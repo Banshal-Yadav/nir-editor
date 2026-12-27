@@ -1069,6 +1069,8 @@ fn eval_create_empty_file() {
                             ListDirectoryTool::NAME,
                             ListDirectoryToolInput {
                                 path: "root".to_string(),
+                                offset: None,
+                                limit: None,
                             },
                         ),
                     ],

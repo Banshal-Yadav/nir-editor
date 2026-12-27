@@ -501,6 +501,8 @@ mod tests {
         // Test listing root directory
         let input = ListDirectoryToolInput {
             path: "project".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -528,6 +530,8 @@ mod tests {
         // Test listing src directory
         let input = ListDirectoryToolInput {
             path: "project/src".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -555,6 +559,8 @@ mod tests {
         // Test listing directory with only files
         let input = ListDirectoryToolInput {
             path: "project/tests".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -589,6 +595,8 @@ mod tests {
 
         let input = ListDirectoryToolInput {
             path: "project/empty_dir".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -708,6 +716,8 @@ mod tests {
         // Test non-existent path
         let input = ListDirectoryToolInput {
             path: "project/nonexistent".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -723,6 +733,8 @@ mod tests {
         // Test trying to list a file instead of directory
         let input = ListDirectoryToolInput {
             path: "project/file.txt".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -793,6 +805,8 @@ mod tests {
         // Listing root directory should exclude private and excluded files
         let input = ListDirectoryToolInput {
             path: "project".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -826,6 +840,8 @@ mod tests {
         // Trying to list an excluded directory should fail
         let input = ListDirectoryToolInput {
             path: "project/.secretdir".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -844,6 +860,8 @@ mod tests {
         // Listing a directory should exclude private files within it
         let input = ListDirectoryToolInput {
             path: "project/visible_dir".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -955,6 +973,8 @@ mod tests {
         // Test listing worktree1/src - should exclude secret.rs and config.toml based on local settings
         let input = ListDirectoryToolInput {
             path: "worktree1/src".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -979,6 +999,8 @@ mod tests {
         // Test listing worktree1/tests - should exclude fixture.sql based on local settings
         let input = ListDirectoryToolInput {
             path: "worktree1/tests".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -999,6 +1021,8 @@ mod tests {
         // Test listing worktree2/lib - should exclude private.js and data.json based on local settings
         let input = ListDirectoryToolInput {
             path: "worktree2/lib".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -1023,6 +1047,8 @@ mod tests {
         // Test listing worktree2/docs - should exclude internal.md based on local settings
         let input = ListDirectoryToolInput {
             path: "worktree2/docs".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -1043,6 +1069,8 @@ mod tests {
         // Test trying to list an excluded directory directly
         let input = ListDirectoryToolInput {
             path: "worktree1/src/secret.rs".into(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -1095,6 +1123,8 @@ mod tests {
             tool.clone().run(
                 ToolInput::resolved(ListDirectoryToolInput {
                     path: "project/link_to_external".into(),
+                    offset: None,
+                    limit: None,
                 }),
                 event_stream,
                 cx,
@@ -1159,6 +1189,8 @@ mod tests {
             tool.clone().run(
                 ToolInput::resolved(ListDirectoryToolInput {
                     path: "project/link_to_external".into(),
+                    offset: None,
+                    limit: None,
                 }),
                 event_stream,
                 cx,
@@ -1226,6 +1258,8 @@ mod tests {
                 tool.clone().run(
                     ToolInput::resolved(ListDirectoryToolInput {
                         path: "project/link_to_external".into(),
+                        offset: None,
+                        limit: None,
                     }),
                     event_stream,
                     cx,
@@ -1277,6 +1311,8 @@ mod tests {
                 tool.clone().run(
                     ToolInput::resolved(ListDirectoryToolInput {
                         path: "project/src".into(),
+                        offset: None,
+                        limit: None,
                     }),
                     event_stream,
                     cx,
@@ -1332,6 +1368,8 @@ mod tests {
                 tool.clone().run(
                     ToolInput::resolved(ListDirectoryToolInput {
                         path: "project/link_dir".into(),
+                        offset: None,
+                        limit: None,
                     }),
                     event_stream,
                     cx,
@@ -1379,6 +1417,8 @@ mod tests {
 
         let input = ListDirectoryToolInput {
             path: skill_dir.to_string_lossy().into_owned(),
+            offset: None,
+            limit: None,
         };
         let output = cx
             .update(|cx| {
@@ -1426,6 +1466,8 @@ mod tests {
 
         let input = ListDirectoryToolInput {
             path: path!("/etc").to_string(),
+            offset: None,
+            limit: None,
         };
         let result = cx
             .update(|cx| {
