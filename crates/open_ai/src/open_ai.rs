@@ -96,6 +96,12 @@ pub enum Model {
     FivePointSixTerra,
     #[serde(rename = "gpt-5.6-luna")]
     FivePointSixLuna,
+    #[serde(rename = "gpt-6-astra")]
+    SixAstra,
+    #[serde(rename = "gpt-6.1-sol")]
+    SixPointOneSol,
+    #[serde(rename = "gpt-6-luna")]
+    SixLuna,
     #[serde(rename = "custom")]
     Custom {
         name: String,
@@ -145,6 +151,9 @@ impl Model {
             "gpt-5.6-sol" => Ok(Self::FivePointSixSol),
             "gpt-5.6-terra" => Ok(Self::FivePointSixTerra),
             "gpt-5.6-luna" => Ok(Self::FivePointSixLuna),
+            "gpt-6-astra" => Ok(Self::SixAstra),
+            "gpt-6.1-sol" => Ok(Self::SixPointOneSol),
+            "gpt-6-luna" => Ok(Self::SixLuna),
             invalid_id => anyhow::bail!("invalid model id '{invalid_id}'"),
         }
     }
@@ -169,6 +178,9 @@ impl Model {
             Self::FivePointSixSol => "gpt-5.6-sol",
             Self::FivePointSixTerra => "gpt-5.6-terra",
             Self::FivePointSixLuna => "gpt-5.6-luna",
+            Self::SixAstra => "gpt-6-astra",
+            Self::SixPointOneSol => "gpt-6.1-sol",
+            Self::SixLuna => "gpt-6-luna",
             Self::Custom { name, .. } => name,
         }
     }
@@ -193,6 +205,9 @@ impl Model {
             Self::FivePointSixSol => "gpt-5.6-sol",
             Self::FivePointSixTerra => "gpt-5.6-terra",
             Self::FivePointSixLuna => "gpt-5.6-luna",
+            Self::SixAstra => "GPT-6 Astra",
+            Self::SixPointOneSol => "GPT-6.1 Sol",
+            Self::SixLuna => "GPT-6 Luna",
             Self::Custom { display_name, .. } => display_name.as_deref().unwrap_or(&self.id()),
         }
     }
@@ -216,7 +231,10 @@ impl Model {
             Self::FivePointFivePro => 1_050_000,
             Self::FivePointSixSol => 1_050_000,
             Self::FivePointSixTerra => 1_050_000,
-            Self::FivePointSixLuna => 1_050_000,
+            Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna => 1_050_000,
             Self::Custom { max_tokens, .. } => *max_tokens,
         }
     }
@@ -243,7 +261,10 @@ impl Model {
             Self::FivePointFivePro => Some(128_000),
             Self::FivePointSixSol => Some(128_000),
             Self::FivePointSixTerra => Some(128_000),
-            Self::FivePointSixLuna => Some(128_000),
+            Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna => Some(128_000),
         }
     }
 
@@ -267,7 +288,10 @@ impl Model {
             | Self::FivePointFive
             | Self::FivePointFivePro
             | Self::FivePointSixTerra
-            | Self::FivePointSixLuna => Some(ReasoningEffort::Medium),
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna => Some(ReasoningEffort::Medium),
             _ => None,
         }
     }
@@ -314,7 +338,12 @@ impl Model {
                 ReasoningEffort::High,
                 ReasoningEffort::XHigh,
             ],
-            Self::FivePointSixSol | Self::FivePointSixTerra | Self::FivePointSixLuna => &[
+            Self::FivePointSixSol
+            | Self::FivePointSixTerra
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna => &[
                 ReasoningEffort::None,
                 ReasoningEffort::Low,
                 ReasoningEffort::Medium,
@@ -368,6 +397,9 @@ impl Model {
             | Self::FivePointSixSol
             | Self::FivePointSixTerra
             | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna
             | Self::FiveNano => true,
             Self::O3 | Model::Custom { .. } => false,
         }
@@ -398,7 +430,10 @@ impl Model {
             | Self::FivePointFivePro
             | Self::FivePointSixSol
             | Self::FivePointSixTerra
-            | Self::FivePointSixLuna => true,
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna => true,
             Self::Four
             | Self::FourOmniMini
             | Self::O3
@@ -428,7 +463,10 @@ impl Model {
             | Self::FivePointFive
             | Self::FivePointSixSol
             | Self::FivePointSixTerra
-            | Self::FivePointSixLuna => true,
+            | Self::FivePointSixLuna
+            | Self::SixAstra
+            | Self::SixPointOneSol
+            | Self::SixLuna => true,
             Self::Four
             | Self::FiveNano
             | Self::FivePointFourNano

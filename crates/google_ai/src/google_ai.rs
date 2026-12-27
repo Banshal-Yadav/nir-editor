@@ -524,6 +524,14 @@ pub enum Model {
     Gemini35Flash,
     #[serde(rename = "gemini-3.1-pro-preview", alias = "gemini-3-pro-preview")]
     Gemini31Pro,
+    #[serde(rename = "gemini-4-argon")]
+    Gemini4Argon,
+    #[serde(rename = "gemini-3.8-flash")]
+    Gemini38Flash,
+    #[serde(rename = "gemini-3.6-flash")]
+    Gemini36Flash,
+    #[serde(rename = "gemini-3.5-flash-lite")]
+    Gemini35FlashLite,
     #[serde(rename = "custom")]
     Custom {
         name: String,
@@ -549,6 +557,10 @@ impl Model {
             Self::Gemini3Flash => "gemini-3-flash-preview",
             Self::Gemini35Flash => "gemini-3.5-flash",
             Self::Gemini31Pro => "gemini-3.1-pro-preview",
+            Self::Gemini4Argon => "gemini-4-argon",
+            Self::Gemini38Flash => "gemini-3.8-flash",
+            Self::Gemini36Flash => "gemini-3.6-flash",
+            Self::Gemini35FlashLite => "gemini-3.5-flash-lite",
             Self::Custom { name, .. } => name,
         }
     }
@@ -561,6 +573,10 @@ impl Model {
             Self::Gemini3Flash => "gemini-3-flash-preview",
             Self::Gemini35Flash => "gemini-3.5-flash",
             Self::Gemini31Pro => "gemini-3.1-pro-preview",
+            Self::Gemini4Argon => "gemini-4-argon",
+            Self::Gemini38Flash => "gemini-3.8-flash",
+            Self::Gemini36Flash => "gemini-3.6-flash",
+            Self::Gemini35FlashLite => "gemini-3.5-flash-lite",
             Self::Custom { name, .. } => name,
         }
     }
@@ -574,6 +590,10 @@ impl Model {
             Self::Gemini3Flash => "Gemini 3 Flash",
             Self::Gemini35Flash => "Gemini 3.5 Flash",
             Self::Gemini31Pro => "Gemini 3.1 Pro",
+            Self::Gemini4Argon => "Gemini 4 Argon",
+            Self::Gemini38Flash => "Gemini 3.8 Flash",
+            Self::Gemini36Flash => "Gemini 3.6 Flash",
+            Self::Gemini35FlashLite => "Gemini 3.5 Flash-Lite",
             Self::Custom {
                 name, display_name, ..
             } => display_name.as_ref().unwrap_or(name),
@@ -588,7 +608,11 @@ impl Model {
             | Self::Gemini31FlashLite
             | Self::Gemini3Flash
             | Self::Gemini35Flash
-            | Self::Gemini31Pro => 1_048_576,
+            | Self::Gemini31Pro
+            | Self::Gemini4Argon
+            | Self::Gemini38Flash
+            | Self::Gemini36Flash
+            | Self::Gemini35FlashLite => 1_048_576,
             Self::Custom { max_tokens, .. } => *max_tokens,
         }
     }
@@ -601,7 +625,11 @@ impl Model {
             | Model::Gemini31FlashLite
             | Model::Gemini3Flash
             | Model::Gemini35Flash
-            | Model::Gemini31Pro => Some(65_536),
+            | Model::Gemini31Pro
+            | Model::Gemini38Flash
+            | Model::Gemini36Flash
+            | Model::Gemini35FlashLite => Some(65_536),
+            Model::Gemini4Argon => Some(1_000_000),
             Model::Custom { .. } => None,
         }
     }
@@ -624,6 +652,10 @@ impl Model {
                 | Self::Gemini3Flash
                 | Self::Gemini35Flash
                 | Self::Gemini31Pro
+                | Self::Gemini4Argon
+                | Self::Gemini38Flash
+                | Self::Gemini36Flash
+                | Self::Gemini35FlashLite
                 | Self::Custom {
                     mode: GoogleModelMode::Thinking { .. },
                     ..
@@ -633,7 +665,13 @@ impl Model {
 
     pub fn supported_thinking_levels(&self) -> &'static [ThinkingLevel] {
         match self {
-            Self::Gemini31FlashLite | Self::Gemini3Flash | Self::Gemini35Flash => &[
+            Self::Gemini31FlashLite
+            | Self::Gemini3Flash
+            | Self::Gemini35Flash
+            | Self::Gemini4Argon
+            | Self::Gemini38Flash
+            | Self::Gemini36Flash
+            | Self::Gemini35FlashLite => &[
                 ThinkingLevel::Minimal,
                 ThinkingLevel::Low,
                 ThinkingLevel::Medium,
@@ -653,7 +691,7 @@ impl Model {
             Self::Gemini31FlashLite => Some(ThinkingLevel::Minimal),
             Self::Gemini3Flash => Some(ThinkingLevel::High),
             Self::Gemini35Flash => Some(ThinkingLevel::Medium),
-            Self::Gemini31Pro => Some(ThinkingLevel::High),
+            Self::Gemini31Pro | Self::Gemini4Argon => Some(ThinkingLevel::High),
             _ => None,
         }
     }
@@ -670,7 +708,11 @@ impl Model {
             Self::Gemini31FlashLite
             | Self::Gemini3Flash
             | Self::Gemini35Flash
-            | Self::Gemini31Pro => GoogleModelMode::Thinking {
+            | Self::Gemini31Pro
+            | Self::Gemini4Argon
+            | Self::Gemini38Flash
+            | Self::Gemini36Flash
+            | Self::Gemini35FlashLite => GoogleModelMode::Thinking {
                 budget_tokens: None,
             },
             Self::Custom { mode, .. } => *mode,
