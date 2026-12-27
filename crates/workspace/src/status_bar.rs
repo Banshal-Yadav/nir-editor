@@ -1,13 +1,13 @@
 use crate::{ItemHandle, MultiWorkspace, Pane, SidebarSide, sidebar_side_context_menu, ToggleWorkspaceSidebar};
 use gpui::{
     AnyView, App, Context, Decorations, Entity, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, WeakEntity, Window, Anchor, FocusHandle,
+    Styled, Subscription, WeakEntity, Window, Anchor, FocusHandle,
     Focusable, Role,
 };
 use settings::{SettingsContent, update_settings_file};
 use std::{any::TypeId, sync::Arc};
 use theme::CLIENT_SIDE_DECORATION_ROUNDING;
-use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*, right_click_menu};
+use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*};
 
 /// Describes how a status-bar item can be hidden by the user.
 ///
@@ -304,30 +304,6 @@ impl StatusBar {
                 this.child(Divider::vertical().color(ui::DividerColor::Border))
             })
     }
-}
-
-#[allow(unused)]
-fn render_hideable_item(
-    side: &'static str,
-    index: usize,
-    item: &dyn StatusItemViewHandle,
-    cx: &App,
-) -> impl IntoElement {
-    let view = item.to_any();
-    let Some(hide) = item.hide_setting(cx) else {
-        return view.into_any_element();
-    };
-
-    let menu_id: SharedString = format!("{side}-item-menu-{index}").into();
-    right_click_menu(menu_id)
-        .trigger(move |_is_active, _window, _cx| view)
-        .menu(move |window, cx| {
-            let hide = hide.clone();
-            ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                add_hide_button_entry(menu, hide)
-            })
-        })
-        .into_any_element()
 }
 
 /// Appends a "Hide Button" entry aligned with surrounding toggleable entries.

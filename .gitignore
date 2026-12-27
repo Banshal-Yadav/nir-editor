@@ -61,8 +61,6 @@ crates/docs_preprocessor/actions.json
 /december-2025-releases.md
 /docs/december-2025-documentation-gaps.md
 
-agent_launcher_debug.log
-
 # NixOS integration test state
 .nixos-test-history
 

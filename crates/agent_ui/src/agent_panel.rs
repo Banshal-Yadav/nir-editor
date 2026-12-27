@@ -99,7 +99,7 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    AgentTerminalSpawner, CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList,
+    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList,
     SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
@@ -1204,47 +1204,6 @@ pub struct AgentPanel {
     last_context_source: Option<AgentContextSource>,
 
     is_active: bool,
-    /// Cached counts for nir analytics — updated asynchronously so the
-    /// render path never does synchronous disk / SQLite I/O.
-    nir_checkpoint_count: usize,
-    nir_log_file_count: usize,
-}
-
-/// Bridge type registered with [`Workspace`] via [`AgentTerminalSpawner`].
-///
-/// Workspace holds a `Box<dyn AgentTerminalSpawner>` (type-erased), so `agent_launcher_page.rs`
-/// can call `workspace.spawn_agent_terminal()` without importing `agent_ui`.
-/// The actual work is forwarded to the live [`AgentPanel`] entity.
-pub struct AgentPanelTerminalSpawner {
-    pub panel: WeakEntity<AgentPanel>,
-}
-
-impl AgentTerminalSpawner for AgentPanelTerminalSpawner {
-    fn spawn_agent_terminal(
-        &mut self,
-        spawn_task: SpawnInTerminal,
-        launch_cmd: Option<String>,
-        agent_icon: Option<SharedString>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if self
-            .panel
-            .update(cx, |panel, cx| {
-                panel.new_terminal_with_task(
-                    spawn_task,
-                    launch_cmd,
-                    agent_icon,
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                );
-            })
-            .is_err()
-        {
-            log::error!("[agent-launcher] AgentPanel entity was released — panel not available");
-        }
-    }
 }
 
 impl AgentPanel {
@@ -1534,10 +1493,6 @@ impl AgentPanel {
                     cx.notify();
                 });
 
-                workspace.set_agent_terminal_spawner(AgentPanelTerminalSpawner {
-                    panel: panel.downgrade(),
-                });
-
                 panel
             })?;
 
@@ -1617,7 +1572,7 @@ impl AgentPanel {
         })
         .detach();
 
-        let mut panel = Self {
+        let panel = Self {
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
@@ -1655,12 +1610,9 @@ impl AgentPanel {
             configuration_subscription: None,
             last_context_source: None,
             is_active: false,
-            nir_checkpoint_count: 0,
-            nir_log_file_count: 0,
         };
 
         panel.ensure_native_agent_connection(cx);
-        panel.refresh_nir_analytics_cache(cx);
         panel
     }
 
@@ -2058,83 +2010,6 @@ impl AgentPanel {
     /// with the AgentPanel so it gets a [`TerminalId`], appears in the sidebar, and persists
     /// across sessions.
     ///
-    /// This is the preferred entry point for the Agent Launcher (Step 4). Callers should
-    /// build a `SpawnInTerminal` describing the agent command and pass it here instead of
-    /// calling `workspace.spawn_in_terminal()`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_terminal_with_task(
-        &mut self,
-        spawn_task: SpawnInTerminal,
-        launch_cmd: Option<String>,
-        agent_icon: Option<SharedString>,
-        source: AgentThreadSource,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        log::debug!(
-            "[agent-launcher] new_terminal_with_task called, supports_terminal={}",
-            self.supports_terminal(cx)
-        );
-        log::debug!("[agent-launcher] new_terminal_with_task: entered");
-        // Only require the project to support terminals (local or remote-server).
-        // Do NOT gate on has_open_project() — agent CLI tools don't need a worktree;
-        // they use the cwd from SpawnInTerminal (or HOME as fallback).
-        if !self.project.read(cx).supports_terminal(cx) {
-            log::warn!(
-                "[agent-launcher] new_terminal_with_task: project.supports_terminal() = false (remote collab?) — aborting"
-            );
-            return;
-        }
-        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
-
-        // Working directory: use spawn_task.cwd if provided, else fall back to project default.
-        let working_directory = spawn_task
-            .cwd
-            .clone()
-            .or_else(|| self.default_terminal_working_directory(cx));
-        let terminal_working_directory = working_directory.clone();
-
-        let terminal_task = self.project.update(cx, |project, cx| {
-            project.create_terminal_task(spawn_task, cx)
-        });
-        let workspace = self.workspace.clone();
-        let workspace_id = self.workspace_id;
-        let project = self.project.downgrade();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let terminal = match terminal_task.await {
-                Ok(terminal) => terminal,
-                Err(error) => {
-                    log::error!("failed to spawn agent panel task terminal: {error:#}");
-                    workspace
-                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                        .log_err();
-                    return anyhow::Ok(());
-                }
-            };
-            this.update_in(cx, |this, window, cx| {
-                let terminal_view = cx.new(|cx| {
-                    TerminalView::new(terminal, workspace, workspace_id, project, window, cx)
-                });
-                this.register_terminal_view(
-                    terminal_view,
-                    terminal_working_directory,
-                    None, // custom_title — none for launcher-spawned terminals
-                    None, // initial_title — title comes from terminal process
-                    launch_cmd,
-                    agent_icon,
-                    true, // focus
-                    source,
-                    window,
-                    cx,
-                );
-                this.focus_handle(cx).focus(window, cx);
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
-    }
-
     fn terminal_working_directory(
         &self,
         workspace: Option<&Workspace>,
@@ -2146,9 +2021,7 @@ impl AgentPanel {
     }
 
     pub fn supports_terminal(&self, cx: &App) -> bool {
-        let result = self.has_open_project(cx) && self.project.read(cx).supports_terminal(cx);
-        log::debug!("[agent-launcher] supports_terminal: {}", result);
-        result
+        self.has_open_project(cx) && self.project.read(cx).supports_terminal(cx)
     }
 
     pub fn should_create_terminal_for_new_entry(&self, cx: &App) -> bool {
@@ -2494,7 +2367,7 @@ impl AgentPanel {
         terminal.report_started_terminal_program(terminal_id, source, cx);
         self.terminals.insert(terminal_id, terminal);
         log::info!(
-            "[agent-launcher] register_terminal_inner: inserted terminal {:?} into self.terminals (count={})",
+            "[agent-panel] register_terminal_inner: inserted terminal {:?} into self.terminals (count={})",
             terminal_id,
             self.terminals.len()
         );
@@ -2506,7 +2379,7 @@ impl AgentPanel {
         cx.emit(AgentPanelEvent::EntryChanged);
         cx.notify();
         log::info!(
-            "[agent-launcher] register_terminal_inner: completed for terminal {:?}",
+            "[agent-panel] register_terminal_inner: completed for terminal {:?}",
             terminal_id
         );
     }
@@ -2680,19 +2553,19 @@ impl AgentPanel {
     fn persist_terminal_metadata(&self, terminal_id: TerminalId, cx: &mut Context<Self>) {
         let Some(store) = TerminalThreadMetadataStore::try_global(cx) else {
             log::warn!(
-                "[agent-launcher] persist_terminal_metadata: TerminalThreadMetadataStore not global — entry will NOT appear in sidebar"
+                "[agent-panel] persist_terminal_metadata: TerminalThreadMetadataStore not global — entry will NOT appear in sidebar"
             );
             return;
         };
         let Some(metadata) = self.terminal_metadata(terminal_id, cx) else {
             log::warn!(
-                "[agent-launcher] persist_terminal_metadata: terminal_metadata() returned None for {:?}",
+                "[agent-panel] persist_terminal_metadata: terminal_metadata() returned None for {:?}",
                 terminal_id
             );
             return;
         };
         log::info!(
-            "[agent-launcher] persist_terminal_metadata: saving terminal {:?} folder_paths={:?} main_paths={:?}",
+            "[agent-panel] persist_terminal_metadata: saving terminal {:?} folder_paths={:?} main_paths={:?}",
             terminal_id,
             metadata.folder_paths(),
             metadata.main_worktree_paths()
@@ -3316,35 +3189,6 @@ impl AgentPanel {
                 cx,
             );
         });
-    }
-
-    /// Fetches nir analytics counts (checkpoints, log files) on a background
-    /// thread and stores the results so `render_panel_options_menu` can read
-    /// them without any synchronous disk / SQLite I/O.
-    fn refresh_nir_analytics_cache(&mut self, cx: &mut Context<Self>) {
-        let entity = cx.entity().downgrade();
-        let task = cx.background_executor().spawn(async move {
-            let checkpoints = nir_analytics::get_state_db_path()
-                .ok()
-                .and_then(|path| nir_analytics::recent_checkpoints(&path).ok())
-                .map(|records| records.len())
-                .unwrap_or(0);
-            let logs = nir_analytics::list_log_files()
-                .map(|files| files.len())
-                .unwrap_or(0);
-            (checkpoints, logs)
-        });
-        cx.spawn(async move |_, cx| {
-            let (checkpoint_count, log_file_count) = task.await;
-            entity
-                .update(cx, |this, cx| {
-                    this.nir_checkpoint_count = checkpoint_count;
-                    this.nir_log_file_count = log_file_count;
-                    cx.notify();
-                })
-                .ok();
-        })
-        .detach();
     }
 
     pub fn activate_draft(

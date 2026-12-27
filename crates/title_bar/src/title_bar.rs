@@ -52,7 +52,7 @@ use ui::{
 use update_version::UpdateVersion;
 use util::ResultExt;
 use workspace::{
-    agent_launcher::AgentLauncherButton, MultiWorkspace, ToggleWorkspaceSidebar,
+    MultiWorkspace, ToggleWorkspaceSidebar,
     ToggleWorktreeSecurity, Workspace, notifications::{NotifyResultExt, NotifyTaskExt as _},
     AccessibleMode,
 };
@@ -206,7 +206,6 @@ pub struct TitleBar {
     _subscriptions: Vec<Subscription>,
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
-    agent_launcher: Entity<AgentLauncherButton>,
     screen_share_popover_handle: PopoverMenuHandle<ContextMenu>,
     _diagnostics_subscription: Option<gpui::Subscription>,
 }
@@ -401,23 +400,20 @@ impl Render for TitleBar {
                         ));
                     }
 
-                    this.when(is_editor || is_agent, |this| {
-                        this.when(is_ai_enabled, |this| this.child(self.agent_launcher.clone()))
-                            .when(is_editor, |this| {
-                                this.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .ml_2()
-                                        .when_some(
-                                            self.render_history_sidebar_toggle(cx),
-                                            |this, btn| this.child(btn),
-                                        )
-                                        .when_some(
-                                            self.render_agent_panel_toggle(cx),
-                                            |this, btn| this.child(btn),
-                                        ),
+                    this.when(is_editor, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .ml_2()
+                                .when_some(
+                                    self.render_history_sidebar_toggle(cx),
+                                    |this, btn| this.child(btn),
                                 )
-                            })
+                                .when_some(
+                                    self.render_agent_panel_toggle(cx),
+                                    |this, btn| this.child(btn),
+                                ),
+                        )
                     })
                 })
                 .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
@@ -549,9 +545,6 @@ impl TitleBar {
             _subscriptions: subscriptions,
             banner,
             update_version,
-            agent_launcher: cx.new(|_| {
-                AgentLauncherButton::new(workspace.weak_handle().upgrade().unwrap())
-            }),
             screen_share_popover_handle: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
         };
