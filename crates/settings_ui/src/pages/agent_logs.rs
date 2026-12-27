@@ -13,8 +13,7 @@ struct SessionStats {
 fn get_session_stats() -> SessionStats {
     let checkpoint_count = nir_analytics::get_state_db_path()
         .ok()
-        .and_then(|path| nir_analytics::recent_checkpoints(&path).ok())
-        .map(|records| records.len())
+        .and_then(|path| nir_analytics::count_checkpoints(&path).ok())
         .unwrap_or(0);
     let log_file_count = nir_analytics::list_log_files()
         .map(|files| files.len())
@@ -59,12 +58,8 @@ const MEMORY_FILES: &[(&str, &str)] = &[
 ];
 
 fn reset_session_history() {
-    if let Ok(state_db) = nir_analytics::get_state_db_path() {
-        if let Err(err) = std::fs::remove_file(&state_db) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                log::error!("failed to remove {}: {err:#}", state_db.display());
-            }
-        }
+    if let Err(err) = nir_analytics::reset_state_db() {
+        log::error!("failed to reset session database: {err:#}");
     }
 
     if let Some(logs_dir) = logs_folder_path() {
@@ -147,7 +142,7 @@ pub(crate) fn render_agent_logs_page(
                         .color(Color::Disabled),
                 )
                 .child(Label::new(format!(
-                    "Recall entries: {} (recent)",
+                    "Recall entries: {}",
                     session_stats.checkpoint_count
                 )))
                 .child(Label::new(format!(

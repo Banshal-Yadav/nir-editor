@@ -1,4 +1,5 @@
-﻿use crate::{AgentTool, ToolCallEventStream, ToolInput};
+﻿use super::brain_memory_tool::is_valid_iso_date;
+use crate::{AgentTool, ToolCallEventStream, ToolInput};
 use agent_client_protocol::schema::v1 as acp;
 use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
@@ -46,14 +47,35 @@ impl AgentTool for DeleteLogEntryTool {
         _event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
+        let background = cx.background_executor().clone();
         cx.spawn(async move |_cx| {
-            let input = input.recv().await.map_err(|e| format!("Failed to receive input: {e}"))?;
+            let input = input
+                .recv()
+                .await
+                .map_err(|e| format!("Failed to receive input: {e}"))?;
 
-            match nir_analytics::delete_log_entry(&input.date, &input.entry_id) {
-                Ok(true) => Ok(format!("Deleted log entry `{}` from {}.", input.entry_id, input.date)),
-                Ok(false) => Ok(format!("Log entry `{}` not found in {}.", input.entry_id, input.date)),
-                Err(e) => Err(format!("Failed to delete log entry: {e}")),
-            }
+            background
+                .spawn(async move {
+                    if !is_valid_iso_date(&input.date) {
+                        return Err("Error: date must be in YYYY-MM-DD format.".to_string());
+                    }
+                    let entry_id = input.entry_id.trim();
+                    if entry_id.is_empty() {
+                        return Err("Error: entry_id must not be empty.".to_string());
+                    }
+                    match nir_analytics::delete_log_entry(&input.date, entry_id) {
+                        Ok(true) => Ok(format!(
+                            "Deleted log entry `{entry_id}` from {}.",
+                            input.date
+                        )),
+                        Ok(false) => Ok(format!(
+                            "Log entry `{entry_id}` not found in {}.",
+                            input.date
+                        )),
+                        Err(e) => Err(format!("Failed to delete log entry: {e}")),
+                    }
+                })
+                .await
         })
     }
 }

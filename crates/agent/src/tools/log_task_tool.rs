@@ -1,10 +1,10 @@
-﻿use crate::{AgentTool, ToolCallEventStream, ToolInput};
+﻿use super::brain_memory_tool::truncate_chars;
+use crate::{AgentTool, ToolCallEventStream, ToolInput};
 use agent_client_protocol::schema::v1 as acp;
 use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use anyhow::Context;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct LogTaskInput {
@@ -25,7 +25,7 @@ impl AgentTool for LogTaskTool {
     const NAME: &'static str = "log_task_completion";
 
     fn description() -> SharedString {
-        "Record a task completion in the persistent log. Returns an Entry ID on success (format: YYYY-MM-DD-YYYYMMDDHHMMSS-xxxx). Call this only when code was written, a bug was fixed, a file was created/modified, a build ran, a test passed, a meaningful engineering milestone was reached, or when the user explicitly asks you to log something. NEVER use this for acknowledgments, confirmations, conversation, reading files, or any action that didn't produce a concrete output.".into()
+        "Record a completed engineering milestone in the persistent cross-session task log. Returns an Entry ID (YYYY-MM-DD-YYYYMMDDHHMMSS-xxxx). Use only for meaningful finished work worth recalling later (features, architecture changes, bug fixes) or when the user asks to log something — not for small tweaks, reading files, or conversation.".into()
     }
 
     fn kind() -> acp::ToolKind {
@@ -43,10 +43,8 @@ impl AgentTool for LogTaskTool {
         let task = input.task_completed.trim();
         if task.is_empty() {
             "log_task_completion".into()
-        } else if task.len() > 60 {
-            format!("{}…", &task[..60]).into()
         } else {
-            task.to_string().into()
+            truncate_chars(task, 60).into()
         }
     }
 
@@ -56,36 +54,24 @@ impl AgentTool for LogTaskTool {
         _event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
+        let background = cx.background_executor().clone();
         cx.spawn(async move |_cx| {
-            let input = input.recv().await.map_err(|e| format!("Failed to receive input: {e}"))?;
+            let input = input
+                .recv()
+                .await
+                .map_err(|e| format!("Failed to receive input: {e}"))?;
 
-            if !nir_analytics::load_session_config().enabled {
-                return Ok("Session history disabled — task not logged.".to_string());
-            }
-
-            let log_line = format!("Completed Task: {}", input.task_completed);
-            let entry_id = nir_analytics::write_daily_log(&log_line)
-                .map_err(|e| e.to_string())?;
-
-            let database_path = nir_analytics::get_state_db_path()
-                .context("Failed to resolve state database path for FTS5 insert")
-                .map_err(|e| e.to_string())?;
-            let connection = nir_analytics::init_storage_engine(&database_path)
-                .context("Failed to open state database for FTS5 insert")
-                .map_err(|e| e.to_string())?;
-            let checkpoint = nir_analytics::CheckPointRecord {
-                id: entry_id.clone(),
-                timestamp: chrono::Utc::now().timestamp(),
-                category: "task_completion".to_string(),
-                summary: input.task_completed,
-                tags: String::new(),
-                error_recovery: false,
-            };
-            nir_analytics::insert_checkpoint(&connection, &checkpoint)
-                .context("Failed to write checkpoint to FTS5 index")
-                .map_err(|e| e.to_string())?;
-
-            Ok(format!("Milestone logged successfully. Entry ID: {entry_id}"))
+            background
+                .spawn(async move {
+                    match nir_analytics::record_task_completion(&input.task_completed) {
+                        Ok(Some(entry_id)) => {
+                            Ok(format!("Milestone logged successfully. Entry ID: {entry_id}"))
+                        }
+                        Ok(None) => Ok("Session history disabled — task not logged.".to_string()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+                .await
         })
     }
 }

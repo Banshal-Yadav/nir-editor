@@ -4,14 +4,15 @@ use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use agent_client_protocol::schema::v1 as acp;
+use super::brain_memory_tool::truncate_chars;
 use crate::{AgentTool, ToolCallEventStream, ToolInput};
+use agent_client_protocol::schema::v1 as acp;
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RecallPastContextInput {
-    /// Optional keywords to filter lines (e.g., 'database' or 'css'). Use when searching for specific technical topics. Do NOT include filler words like 'strategy', 'configuration', 'history', or 'logs'.
+    /// Optional keywords to filter entries (e.g., 'database' or 'css'). Space-separated words match in any order.
     pub query: Option<String>,
-    /// Set to true when asking generic temporal questions like "What did we do last time?" or "Review my previous session" without specific keywords.
+    /// Set to true when asking generic temporal questions like "What did we do last time?" without specific keywords.
     pub last_session_fallback: Option<bool>,
 }
 
@@ -24,7 +25,7 @@ impl AgentTool for RecallPastContextTool {
     const NAME: &'static str = "recall_past_context";
 
     fn description() -> SharedString {
-        "Search cross-session telemetry logs for historical context. Use query when searching for specific technical topics. Use last_session_fallback: true (and leave query null) when asking generic temporal questions like 'What did we do last time?' or 'Review my previous session'.".into()
+        "Search cross-session task logs for historical context. Pass space-separated keywords in `query`, or set `last_session_fallback: true` (leaving `query` null) for recent-session questions like 'What did we do last time?'.".into()
     }
 
     fn kind() -> acp::ToolKind {
@@ -41,13 +42,8 @@ impl AgentTool for RecallPastContextTool {
         };
         if input.last_session_fallback.unwrap_or(false) {
             "mode=last_session".into()
-        } else if let Some(query) = input.query.as_deref() {
-            let q = if query.len() > 40 {
-                format!("{}…", &query[..40])
-            } else {
-                query.to_string()
-            };
-            format!("query={}", q).into()
+        } else if let Some(query) = input.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            format!("query={}", truncate_chars(query, 40)).into()
         } else {
             "recall_past_context".into()
         }
@@ -59,15 +55,21 @@ impl AgentTool for RecallPastContextTool {
         _event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<String, String>> {
+        let background = cx.background_executor().clone();
         cx.spawn(async move |_cx| {
-            let input = input.recv().await.map_err(|e| format!("Failed to receive input: {e}"))?;
-            
-            execute_recall_past_context(input).await.map_err(|e| e.to_string())
+            let input = input
+                .recv()
+                .await
+                .map_err(|e| format!("Failed to receive input: {e}"))?;
+
+            background
+                .spawn(async move { execute_recall_past_context(input).map_err(|e| e.to_string()) })
+                .await
         })
     }
 }
 
-async fn execute_recall_past_context(input: RecallPastContextInput) -> Result<String> {
+fn execute_recall_past_context(input: RecallPastContextInput) -> Result<String> {
     let database_path = nir_analytics::get_state_db_path()
         .context("Failed to resolve state database path")?;
 
@@ -94,7 +96,9 @@ async fn execute_recall_past_context(input: RecallPastContextInput) -> Result<St
         .context("Failed to execute FTS5 search against state database")?;
 
     if records.is_empty() {
-        return Ok(format!("No historical log matches found for query: '{}'", query));
+        return Ok(format!(
+            "No historical log matches found for query: '{query}'"
+        ));
     }
 
     Ok(records
@@ -108,9 +112,6 @@ async fn execute_recall_past_context(input: RecallPastContextInput) -> Result<St
 /// human-readable recall output. The entry ID lets downstream tools like
 /// `delete_log_entry` target specific log lines.
 fn format_record_line(record: &nir_analytics::CheckPointRecord) -> String {
-    let date = record
-        .id
-        .get(..10)
-        .unwrap_or("Unknown Date");
-    format!("[{}] {} (ID: {})", date, record.summary, record.id)
+    let date = record.id.get(..10).unwrap_or("Unknown Date");
+    format!("[{date}] {} (ID: {})", record.summary, record.id)
 }

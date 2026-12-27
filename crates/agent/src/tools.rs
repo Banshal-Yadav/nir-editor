@@ -196,9 +196,6 @@ macro_rules! tools {
 //    `crates/settings_ui/src/pages/tool_permissions_setup.rs`: every tool must
 //    be in the permission-UI `TOOLS` list (if it calls
 //    `decide_permission_from_settings`) or in `EXCLUDED_TOOLS`.
-// 3. `tool_feature_flag_enabled`: some tools are gated behind a feature flag and
-//    are dropped unless it is active. The agent-profile UI uses the same gate so
-//    it never offers a tool the agent can't actually use.
 tools! {
     ApplyCodeActionTool,
     CopyPathTool,
@@ -233,18 +230,11 @@ tools! {
     UpdateTitleTool,
 }
 
-/// Some built-in tools are gated behind a feature flag and only become usable
-/// once that flag is active. Tools without a flag are always available.
-///
-/// This is the single source of truth for that gating: `Thread::enabled_tools`
-/// uses it to decide what the model receives, and the agent-profile
-/// configuration UI uses it to decide what to offer — so the UI can never list
-/// a tool the agent would silently drop (see #56778).
+/// All built-in tools are enabled unconditionally for local/offline builds.
+/// Upstream gated LSP tools (`find_references`, `go_to_definition`, code actions,
+/// `rename_symbol`) and sub-agent tools (`create_thread`, `list_agents_and_models`)
+/// behind server feature flags.
 pub fn tool_feature_flag_enabled(_tool_name: &str, _cx: &App) -> bool {
-    // All tools enabled — feature flags removed for local/offline builds.
-    // Flags gated LSP tools (find_references, go_to_definition, code_actions,
-    // rename_symbol) and sub-agent tools (create_thread, list_agents_and_models),
-    // all of which are safe with a working LSP server.
     true
 }
 

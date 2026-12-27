@@ -1,122 +1,159 @@
 ﻿use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use chrono::Utc;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
-
+use agent_client_protocol::schema::v1 as acp;
 use gpui::{App, Entity, SharedString, Task};
 use project::Project;
-use agent_client_protocol::schema::v1 as acp;
 
 use crate::{AgentTool, ToolCallEventStream, ToolInput};
 
-const WORKING_NOTES_SECTION: &str = "## 📝 Working Notes";
+pub(super) const WORKING_NOTES_SECTION: &str = "## 📝 Working Notes";
+
+static ENTRY_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^### \[([^\]]+)\] (\d{4}-\d{2}-\d{2}) \| ID: ([a-zA-Z0-9_-]+)(?:\s+\[updated\s+([^\]]+)\])?\s*$",
+    )
+    .unwrap()
+});
+static MEMORY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ID_SEQ: AtomicU32 = AtomicU32::new(0);
+static BACKUP_SEQ: AtomicU32 = AtomicU32::new(0);
 
 pub fn brain_dir() -> PathBuf {
-    let base = if cfg!(windows) {
-        std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string())
-    } else {
-        std::env::var("HOME").unwrap_or_else(|_| ".".to_string())
-    };
-    PathBuf::from(base).join(".nir").join("brain")
+    nir_analytics::get_brain_dir().unwrap_or_else(|_| {
+        let base = if cfg!(windows) {
+            std::env::var("APPDATA")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string())
+        } else {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string())
+        };
+        PathBuf::from(base).join(".nir").join("brain")
+    })
 }
 
 pub fn memory_dir() -> PathBuf {
     brain_dir().join("memory")
 }
 
-pub fn backup_dir() -> PathBuf {
-    brain_dir().join("memory").join(".backups")
+fn backup_dir() -> PathBuf {
+    memory_dir().join(".backups")
 }
 
-fn get_today_date() -> String {
+pub(super) fn get_today_date() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
 }
 
-fn get_clock_time() -> String {
+pub(super) fn get_clock_time() -> String {
     Utc::now().format("%H:%M:%S").to_string()
 }
 
-fn is_valid_iso_date(date: &str) -> bool {
-    let re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
-    re.is_match(date)
+pub(super) fn is_valid_iso_date(date: &str) -> bool {
+    nir_analytics::is_valid_iso_date(date)
 }
 
-fn build_entry_id(date: &str) -> String {
+pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+        None => s.to_string(),
+    }
+}
+
+pub(super) fn build_entry_id(date: &str) -> String {
     let compact = Utc::now().format("%Y%m%dT%H%M%S").to_string();
-    let random: u32 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos() % 10000;
-    format!("{}-{}-{:04}", date, compact, random)
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let suffix = (nanos.wrapping_add(seq)) % 10000;
+    format!("{date}-{compact}-{suffix:04}")
 }
 
-
-fn ensure_dir(dir_path: &Path) {
+pub(super) fn ensure_dir(dir_path: &Path) -> Result<(), String> {
     if !dir_path.exists() {
-        let _ = fs::create_dir_all(dir_path);
-    }
-}
-
-fn ensure_bookmark_file(file_path: &Path) {
-    if !file_path.exists() {
-        let content = format!("# 📌 Bookmarks & Ideas\n\n> ⚠️ AGENT RULE: Append only. Never rewrite this file. Use brain_memory with target=bookmark.\n\n## 💡 Ideas\n\n## 🔗 Links\n\n## 📝 Prompts & Tests\n\n## 🧪 Things to Try\n\n{}\n\n", WORKING_NOTES_SECTION);
-        let _ = fs::write(file_path, content);
-    }
-}
-
-fn auto_backup(file_path: &Path) {
-    if !file_path.exists() {
-        return;
-    }
-    let b_dir = backup_dir();
-    ensure_dir(&b_dir);
-    let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
-    let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%S").to_string();
-    let backup_path = b_dir.join(format!("{}.{}.bak", file_name, timestamp));
-    if let Ok(_) = fs::copy(file_path, &backup_path) {
-        if let Ok(entries) = fs::read_dir(&b_dir) {
-            let mut backups: Vec<String> = entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    if n.starts_with(file_name.as_ref()) {
-                        Some(n)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            backups.sort();
-            backups.reverse();
-            for old in backups.into_iter().skip(5) {
-                let _ = fs::remove_file(b_dir.join(old));
-            }
-        }
-    }
-}
-
-fn safe_write(file_path: &Path, content: &str) -> Result<(), String> {
-    auto_backup(file_path);
-    fs::write(file_path, content).map_err(|e| format!("Write failed: {}", e))?;
-    let actual = fs::read_to_string(file_path).map_err(|_| "Verify failed".to_string())?;
-    if actual != content {
-        return Err("Verification failed after write. Backup exists.".to_string());
+        fs::create_dir_all(dir_path)
+            .map_err(|e| format!("Failed to create directory {}: {e}", dir_path.display()))?;
     }
     Ok(())
 }
 
-fn ensure_working_notes_section(file_path: &Path, target_name: &str) -> Result<String, String> {
+pub(super) fn atomic_write(file_path: &Path, content: &str) -> Result<(), String> {
+    nir_analytics::atomic_write(file_path, content).map_err(|e| e.to_string())
+}
+
+fn ensure_bookmark_file(file_path: &Path) -> Result<(), String> {
     if !file_path.exists() {
-        if target_name == "bookmark" {
-            ensure_bookmark_file(file_path);
-        } else {
-            let content = format!("# {}\n\n## 📝 Working Notes\n\n", target_name.to_uppercase());
-            let _ = fs::write(file_path, content);
+        let content = format!(
+            "# 📌 Bookmarks & Ideas\n\n> ⚠️ AGENT RULE: Append only. Never rewrite this file. Use brain_memory with target=bookmark.\n\n## 💡 Ideas\n\n## 🔗 Links\n\n## 📝 Prompts & Tests\n\n## 🧪 Things to Try\n\n{WORKING_NOTES_SECTION}\n\n"
+        );
+        atomic_write(file_path, &content)?;
+    }
+    Ok(())
+}
+
+fn auto_backup(file_path: &Path) -> Result<(), String> {
+    if !file_path.exists() {
+        return Ok(());
+    }
+    let b_dir = backup_dir();
+    ensure_dir(&b_dir)?;
+    let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
+    let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-%3f").to_string();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup_path = b_dir.join(format!("{file_name}.{timestamp}-{seq:04}.bak"));
+    fs::copy(file_path, &backup_path)
+        .map_err(|e| format!("Failed to create auto-backup for {file_name}: {e}"))?;
+
+    let prefix = format!("{file_name}.");
+    if let Ok(entries) = fs::read_dir(&b_dir) {
+        let mut backups: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                (n.starts_with(&prefix) && n.ends_with(".bak")).then_some(n)
+            })
+            .collect();
+        backups.sort();
+        backups.reverse();
+        for old in backups.into_iter().skip(5) {
+            if let Err(err) = fs::remove_file(b_dir.join(&old)) {
+                log::warn!("Failed to prune old auto-backup {old}: {err}");
+            }
         }
     }
-    let mut content = fs::read_to_string(file_path).unwrap_or_default();
+    Ok(())
+}
+
+fn safe_write(file_path: &Path, content: &str) -> Result<(), String> {
+    auto_backup(file_path)?;
+    atomic_write(file_path, content)
+}
+
+fn init_target_file(file_path: &Path, target_name: &str) -> Result<(), String> {
+    if target_name == "bookmark" {
+        ensure_bookmark_file(file_path)
+    } else {
+        let content = format!("# {}\n\n{WORKING_NOTES_SECTION}\n\n", target_name.to_uppercase());
+        atomic_write(file_path, &content)
+    }
+}
+
+fn ensure_working_notes_section(file_path: &Path, target_name: &str) -> Result<String, String> {
+    if !file_path.exists() {
+        init_target_file(file_path, target_name)?;
+    }
+    let mut content = fs::read_to_string(file_path)
+        .map_err(|e| format!("Failed to read {target_name}.md: {e}"))?;
     if !content.contains(WORKING_NOTES_SECTION) {
         let separator = if content.ends_with("\n\n") {
             ""
@@ -125,83 +162,88 @@ fn ensure_working_notes_section(file_path: &Path, target_name: &str) -> Result<S
         } else {
             "\n\n"
         };
-        content = format!("{}{}{}\n\n", content, separator, WORKING_NOTES_SECTION);
+        content = format!("{content}{separator}{WORKING_NOTES_SECTION}\n\n");
         safe_write(file_path, &content)?;
     }
-    fs::read_to_string(file_path).map_err(|e| e.to_string())
+    Ok(content)
 }
 
-struct BlockParts {
-    before: String,
-    section: String,
-    after: String,
+pub(super) struct BlockParts {
+    pub(super) before: String,
+    pub(super) section: String,
+    pub(super) after: String,
 }
 
-fn extract_working_notes_block(content: &str) -> BlockParts {
-    if let Some(section_idx) = content.find(WORKING_NOTES_SECTION) {
-        let after_header = &content[section_idx + WORKING_NOTES_SECTION.len()..];
-        let next_section_regex = Regex::new(r"\n## ").unwrap();
-        let next_section_offset = next_section_regex
-            .find(after_header)
-            .map(|m| m.start())
-            .unwrap_or(after_header.len());
-
-        BlockParts {
-            before: content[..section_idx].to_string(),
-            section: format!("{}{}", WORKING_NOTES_SECTION, &after_header[..next_section_offset]),
-            after: after_header[next_section_offset..].to_string(),
-        }
-    } else {
-        BlockParts {
+/// Splits on the next top-level `## ` heading outside fenced code blocks so headings
+/// embedded in code snippets do not truncate Working Notes.
+pub(super) fn extract_working_notes_block(content: &str) -> BlockParts {
+    let Some(section_idx) = content.find(WORKING_NOTES_SECTION) else {
+        return BlockParts {
             before: content.to_string(),
-            section: format!("{}\n\n", WORKING_NOTES_SECTION),
-            after: "".to_string(),
+            section: format!("{WORKING_NOTES_SECTION}\n\n"),
+            after: String::new(),
+        };
+    };
+
+    let after_header_start = section_idx + WORKING_NOTES_SECTION.len();
+    let after_header = &content[after_header_start..];
+    let mut next_section_offset = after_header.len();
+    let mut offset = 0;
+    let mut in_fence = false;
+
+    for chunk in after_header.split_inclusive('\n') {
+        let trimmed = chunk.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence && offset > 0 && chunk.starts_with("## ") {
+            next_section_offset = offset;
+            break;
         }
+        offset += chunk.len();
+    }
+
+    BlockParts {
+        before: content[..section_idx].to_string(),
+        section: format!(
+            "{WORKING_NOTES_SECTION}{}",
+            &after_header[..next_section_offset]
+        ),
+        after: after_header[next_section_offset..].to_string(),
     }
 }
 
-fn build_entry(date: &str, id: &str, content: &str) -> String {
-    format!("### [{}] {} | ID: {}\n{}\n\n---\n\n", get_clock_time(), date, id, content.trim())
+pub(super) struct ParsedEntry {
+    pub(super) id: String,
+    pub(super) date: String,
+    pub(super) time: String,
+    pub(super) content: String,
+    pub(super) updated_time: Option<String>,
 }
 
-struct ParsedEntry {
-    id: String,
-    date: String,
-    time: String,
-    content: String,
-    updated_time: Option<String>,
+fn finalize_entry(mut entry: ParsedEntry, content_lines: &mut Vec<&str>) -> ParsedEntry {
+    let content_str = content_lines.join("\n");
+    content_lines.clear();
+    let trimmed = content_str.trim();
+    let body = trimmed
+        .strip_suffix("\n\n---")
+        .or_else(|| (trimmed == "---").then_some(""))
+        .unwrap_or(trimmed);
+    entry.content = body.trim().to_string();
+    entry
 }
 
-fn list_entries(section: &str) -> Vec<ParsedEntry> {
+pub(super) fn list_entries(section: &str) -> Vec<ParsedEntry> {
     let mut entries = Vec::new();
-    let lines: Vec<&str> = section.lines().collect();
-    let header_re = Regex::new(r"^### \[([^\]]+)\] (\d{4}-\d{2}-\d{2}) \| ID: ([a-zA-Z0-9_-]+)(?:\s+\[updated\s+([^\]]+)\])?\s*$").unwrap();
-    
     let mut current_entry: Option<ParsedEntry> = None;
     let mut current_content = Vec::new();
-    
-    for line in lines {
+
+    for line in section.lines() {
         let trimmed_line = line.trim();
         if trimmed_line.starts_with("### [") {
-            if let Some(cap) = header_re.captures(trimmed_line) {
+            if let Some(cap) = ENTRY_HEADER_RE.captures(trimmed_line) {
                 if let Some(entry) = current_entry.take() {
-                    let content_str = current_content.join("\n");
-                    let mut trimmed = content_str.trim().to_string();
-                    if trimmed.ends_with("\n---") {
-                        trimmed.truncate(trimmed.len() - 4);
-                    } else if trimmed == "---" {
-                        trimmed.clear();
-                    }
-                    entries.push(ParsedEntry {
-                        time: entry.time,
-                        date: entry.date,
-                        id: entry.id,
-                        content: trimmed.trim().to_string(),
-                        updated_time: entry.updated_time,
-                    });
-                    current_content.clear();
+                    entries.push(finalize_entry(entry, &mut current_content));
                 }
-                
                 current_entry = Some(ParsedEntry {
                     time: cap[1].trim().to_string(),
                     date: cap[2].trim().to_string(),
@@ -212,64 +254,78 @@ fn list_entries(section: &str) -> Vec<ParsedEntry> {
                 continue;
             }
         }
-        
         if current_entry.is_some() {
             current_content.push(line);
         }
     }
-    
+
     if let Some(entry) = current_entry {
-        let content_str = current_content.join("\n");
-        let mut trimmed = content_str.trim().to_string();
-        if trimmed.ends_with("\n---") {
-            trimmed.truncate(trimmed.len() - 4);
-        } else if trimmed == "---" {
-            trimmed.clear();
-        }
-        entries.push(ParsedEntry {
-            time: entry.time,
-            date: entry.date,
-            id: entry.id,
-            content: trimmed.trim().to_string(),
-            updated_time: entry.updated_time,
-        });
+        entries.push(finalize_entry(entry, &mut current_content));
     }
-    
+
     entries
 }
 
-fn serialize_entries(entries: &[ParsedEntry]) -> String {
-    let mut out = String::new();
-    out.push_str(WORKING_NOTES_SECTION);
-    out.push_str("\n\n");
+pub(super) fn format_entry_block(entry: &ParsedEntry) -> String {
+    let updated_suffix = entry
+        .updated_time
+        .as_deref()
+        .map(|ut| format!(" [updated {ut}]"))
+        .unwrap_or_default();
+    format!(
+        "[{}] {} | ID: {}{}\n{}",
+        entry.time, entry.date, entry.id, updated_suffix, entry.content
+    )
+}
+
+pub(super) fn build_entry_markdown(date: &str, id: &str, content: &str) -> String {
+    format!(
+        "### [{}] {} | ID: {}\n{}\n\n---\n\n",
+        get_clock_time(),
+        date,
+        id,
+        content.trim()
+    )
+}
+
+pub(super) fn serialize_entries(entries: &[ParsedEntry]) -> String {
+    let mut out = format!("{WORKING_NOTES_SECTION}\n\n");
     for e in entries {
-        let updated_suffix = if let Some(ref ut) = e.updated_time {
-            format!(" [updated {}]", ut)
-        } else {
-            "".to_string()
-        };
-        out.push_str(&format!("### [{}] {} | ID: {}{}\n{}\n\n---\n\n", e.time, e.date, e.id, updated_suffix, e.content.trim()));
+        let updated_suffix = e
+            .updated_time
+            .as_deref()
+            .map(|ut| format!(" [updated {ut}]"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "### [{}] {} | ID: {}{}\n{}\n\n---\n\n",
+            e.time,
+            e.date,
+            e.id,
+            updated_suffix,
+            e.content.trim()
+        ));
     }
     out
 }
 
-fn is_duplicate_entry(entries: &[ParsedEntry], target_date: &str, new_content: &str) -> bool {
-    let snippet = new_content.trim().chars().take(60).collect::<String>().to_lowercase();
-    entries.iter().any(|e| {
-        e.date == target_date && e.content.chars().take(60).collect::<String>().to_lowercase() == snippet
-    })
+fn eq_ignore_case(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
-fn read_full_file(file_path: &Path, target_name: &str) -> String {
+fn is_duplicate_entry(entries: &[ParsedEntry], target_date: &str, new_content: &str) -> bool {
+    let needle = new_content.trim();
+    entries
+        .iter()
+        .any(|e| e.date == target_date && eq_ignore_case(e.content.trim(), needle))
+}
+
+fn read_full_file(file_path: &Path, target_name: &str) -> Result<String, String> {
     if !file_path.exists() {
-        if target_name == "bookmark" {
-            ensure_bookmark_file(file_path);
-        } else {
-            let content = format!("# {}\n\n## 📝 Working Notes\n\n", target_name.to_uppercase());
-            let _ = fs::write(file_path, content);
-        }
+        return Ok(format!("[{target_name}.md does not exist yet]"));
     }
-    fs::read_to_string(file_path).unwrap_or_else(|_| format!("[{}: file read error]", target_name))
+    fs::read_to_string(file_path).map_err(|e| format!("[{target_name}: file read error: {e}]"))
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Default, PartialEq)]
@@ -284,6 +340,21 @@ pub enum BrainMemoryAction {
     Modify,
     Delete,
     List,
+}
+
+impl BrainMemoryAction {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Create => "create",
+            Self::Read => "read",
+            Self::BatchRead => "batch-read",
+            Self::DumpAll => "dump-all",
+            Self::Modify => "modify",
+            Self::Delete => "delete",
+            Self::List => "list",
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -313,33 +384,19 @@ impl BrainMemoryTarget {
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BrainMemoryInput {
-    /// Action to perform:
-    /// - auto: Infer from content
-    /// - create: Add a new entry
-    /// - read: Retrieve entries
-    /// - batch-read: Read from multiple targets at once
-    /// - dump-all: Read all 5 memory files in full
-    /// - list: Show summary index (IDs and first lines only)
-    /// - modify: Update existing entry
-    /// - delete: Remove entry
+    /// Action: `auto`, `create`, `read`, `batch-read`, `dump-all`, `list`, `modify`, `delete`.
     #[serde(default)]
     action: BrainMemoryAction,
-    /// Destination file target:
-    /// - auto: Defaults to 'settings'
-    /// - about: Identity/Personal info
-    /// - goals: Objectives/Milestones
-    /// - settings: System configurations
-    /// - projects: Active work tracking
-    /// - bookmark: Quick links and ideas
+    /// Target: `auto` (`settings`), `about`, `goals`, `settings`, `projects`, `bookmark`.
     #[serde(default)]
     target: BrainMemoryTarget,
-    /// Comma-separated list of targets (for BatchRead).
+    /// Comma-separated target list for `batch-read`.
     targets: Option<String>,
-    /// The content to write or modify.
+    /// Entry content for `create` or `modify`.
     content: Option<String>,
-    /// The date of the entry to modify or delete.
+    /// ISO date (`YYYY-MM-DD`) filter/target.
     date: Option<String>,
-    /// The ID of the entry to modify or delete.
+    /// Entry ID for `read`, `modify`, or `delete`.
     id: Option<String>,
 }
 
@@ -360,39 +417,9 @@ impl AgentTool for BrainMemoryTool {
     const NAME: &'static str = "brain_memory";
 
     fn description() -> SharedString {
-        "Personal memory/context files (about, goals, settings, projects, bookmark). NOT for project source files — use `read_file` for those.
+        "Personal memory files (about, goals, settings, projects, bookmark). NOT for project source files (`read_file`) or chronological milestone logs (`log_task_completion`).
 
-AVAILABLE ACTIONS:
-- `auto`: Infer action from content (default)
-- `create`: Add a new entry to a target file
-- `read`: Retrieve entries by ID, date, or all from a target
-- `batch-read`: Read from multiple targets at once (comma-separated targets)
-- `dump-all`: Read all 5 memory files in full
-- `list`: Show summary index (IDs and first lines only — not full content)
-- `modify`: Update an existing entry by ID
-- `delete`: Remove an entry by ID
-
-WHEN TO USE:
-- Persisting user preferences, identity, or project context across sessions
-- Logging milestones, goals, or completed tasks
-- Storing bookmarks, links, or ideas the user wants to keep
-- Recording agent configuration or tool settings
-
-WHEN NOT TO USE:
-- For session-scoped working notes — use `scratchpad` instead
-- For one-off information that doesn't need to persist
-- Do NOT delete without reading first; deletions are by ID and irreversible
-- NOT for reading project source files — use `read_file` for those
-
-TARGETS:
-- `auto`: Defaults to `settings` (default for create with no target)
-- `about`: Identity & personal info
-- `goals`: Objectives & milestones
-- `settings`: System configurations
-- `projects`: Active work tracking
-- `bookmark`: Links, ideas, things to try
-
-Backups: every write auto-saves to `~/.nir/brain/memory/.backups/` (last 5 kept).".into()
+`read` / `list` inspect the `## 📝 Working Notes` section; use `batch-read` or `dump-all` to read full files including top-level sections. Writes are atomic and create a backup (last 5 kept) before modifying — no need to call `brain_backup` before routine edits.".into()
     }
 
     fn kind() -> acp::ToolKind {
@@ -407,13 +434,9 @@ Backups: every write auto-saves to `~/.nir/brain/memory/.backups/` (last 5 kept)
         let Ok(input) = input else {
             return "brain_memory".into();
         };
-        let action = serde_json::to_value(input.action)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "auto".to_string());
-        let mut parts = vec![format!("action={}", action)];
+        let mut parts = vec![format!("action={}", input.action.as_str())];
         if let Some(targets) = input.targets.as_deref() {
-            parts.push(format!("targets={}", targets));
+            parts.push(format!("targets={targets}"));
         } else if input.target.as_str() != "auto" {
             parts.push(format!("target={}", input.target.as_str()));
         }
@@ -426,195 +449,296 @@ Backups: every write auto-saves to `~/.nir/brain/memory/.backups/` (last 5 kept)
         _event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<String, String>> {
+        let background = cx.background_executor().clone();
         cx.spawn(async move |_cx| {
-            let input = input.recv().await.map_err(|e| format!("Failed to receive input: {e}"))?;
+            let input = input
+                .recv()
+                .await
+                .map_err(|e| format!("Failed to receive input: {e}"))?;
 
-            let mut action = input.action;
-            if action == BrainMemoryAction::Auto {
-                action = if input.content.as_ref().map(|c| !c.trim().is_empty()).unwrap_or(false) {
-                    BrainMemoryAction::Create
-                } else {
-                    BrainMemoryAction::Read
-                };
-            }
-
-            if let Some(ref date) = input.date {
-                if !is_valid_iso_date(date) {
-                    return Err("Error: date must be in YYYY-MM-DD format.".to_string());
-                }
-            }
-
-            let target_date = input.date.clone().unwrap_or_else(|| get_today_date());
-            let target_name = if input.target.as_str() != "auto" {
-                input.target.as_str()
-            } else {
-                "settings"
-            };
-
-            let m_dir = memory_dir();
-            ensure_dir(&m_dir);
-
-            let target_file = m_dir.join(format!("{}.md", target_name));
-
-            if action == BrainMemoryAction::DumpAll {
-                let all_targets = ["about", "goals", "settings", "projects", "bookmark"];
-                let mut results = Vec::new();
-                for t in all_targets {
-                    let fp = m_dir.join(format!("{}.md", t));
-                    let content = read_full_file(&fp, t);
-                    results.push(format!("{0}\n# {1}\n{0}\n{2}", "=".repeat(40), t.to_uppercase(), content));
-                }
-                return Ok(results.join("\n\n"));
-            }
-
-            if action == BrainMemoryAction::BatchRead {
-                let t_str = input.targets.ok_or_else(|| "Error: 'targets' is required for batch-read.".to_string())?;
-                let valid_set: HashSet<&str> = ["about", "goals", "settings", "projects", "bookmark"].into_iter().collect();
-                let requested: Vec<&str> = t_str.split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| valid_set.contains(s))
-                    .collect();
-                
-                if requested.is_empty() {
-                    return Err(format!("Error: no valid targets found in '{}'. Valid: about, goals, settings, projects, bookmark.", t_str));
-                }
-
-                let mut results = Vec::new();
-                for t in requested {
-                    let fp = m_dir.join(format!("{}.md", t));
-                    let content = read_full_file(&fp, t);
-                    results.push(format!("{0}\n# {1}\n{0}\n{2}", "=".repeat(40), t.to_uppercase(), content));
-                }
-                return Ok(results.join("\n\n"));
-            }
-
-            if action == BrainMemoryAction::List {
-                let content = ensure_working_notes_section(&target_file, target_name)?;
-                let parts = extract_working_notes_block(&content);
-                let entries = list_entries(&parts.section);
-                if entries.is_empty() {
-                    return Ok(format!("No working notes in {}.md.", target_name));
-                }
-                let lines: Vec<String> = entries.iter().enumerate().map(|(i, e)| {
-                    let first_line = e.content.lines().next().unwrap_or("");
-                    let updated_suffix = if let Some(ref ut) = e.updated_time {
-                        format!(" [updated {}]", ut)
-                    } else {
-                        "".to_string()
-                    };
-                    format!("{}. [{}] {} | ID: {}{}\n   {}", i + 1, e.time, e.date, e.id, updated_suffix, first_line)
-                }).collect();
-                return Ok(format!("Working Notes in {}.md ({}):\n\n{}", target_name, entries.len(), lines.join("\n\n")));
-            }
-
-            if action == BrainMemoryAction::Create {
-                let text = input.content.ok_or_else(|| "Error: content is required for 'create'.".to_string())?;
-                if text.trim().is_empty() {
-                    return Err("Error: content is empty.".to_string());
-                }
-                let content = ensure_working_notes_section(&target_file, target_name)?;
-                let parts = extract_working_notes_block(&content);
-                let entries = list_entries(&parts.section);
-
-                if is_duplicate_entry(&entries, &target_date, &text) {
-                    return Ok(format!("Skipped: similar note already exists in {}.md for {}. No duplicate written.", target_name, target_date));
-                }
-
-                let entry_id = build_entry_id(&target_date);
-                let new_entry = build_entry(&target_date, &entry_id, &text);
-                let updated_section = format!("{}\n\n{}", parts.section.trim_end(), new_entry);
-                safe_write(&target_file, &format!("{}{}{}", parts.before, updated_section, parts.after))?;
-                return Ok(format!("Working note created in {}.md with ID {}.", target_name, entry_id));
-            }
-
-            if action == BrainMemoryAction::Read {
-                let content = ensure_working_notes_section(&target_file, target_name)?;
-                let parts = extract_working_notes_block(&content);
-                let entries = list_entries(&parts.section);
-                if entries.is_empty() {
-                    return Ok(format!("No working notes in {}.md.", target_name));
-                }
-
-                if let Some(id) = input.id {
-                    if let Some(found) = entries.iter().find(|e| e.id == id) {
-                        let updated_suffix = if let Some(ref ut) = found.updated_time {
-                            format!(" [updated {}]", ut)
-                        } else {
-                            "".to_string()
-                        };
-                        return Ok(format!("[{}] {} | ID: {}{}\n{}", found.time, found.date, found.id, updated_suffix, found.content));
-                    }
-                    return Err(format!("No working note found with ID {} in {}.md.", id, target_name));
-                }
-
-                if let Some(date) = input.date {
-                    let filtered: Vec<&ParsedEntry> = entries.iter().filter(|e| e.date == date).collect();
-                    if filtered.is_empty() {
-                        return Ok(format!("No working notes for {} in {}.md.", date, target_name));
-                    }
-                    let res: Vec<String> = filtered.iter().map(|e| {
-                        let updated_suffix = if let Some(ref ut) = e.updated_time {
-                            format!(" [updated {}]", ut)
-                        } else {
-                            "".to_string()
-                        };
-                        format!("[{}] {} | ID: {}{}\n{}", e.time, e.date, e.id, updated_suffix, e.content)
-                    }).collect();
-                    return Ok(res.join("\n\n---\n\n"));
-                }
-
-                let res: Vec<String> = entries.iter().map(|e| {
-                    let updated_suffix = if let Some(ref ut) = e.updated_time {
-                        format!(" [updated {}]", ut)
-                    } else {
-                        "".to_string()
-                    };
-                    format!("[{}] {} | ID: {}{}\n{}", e.time, e.date, e.id, updated_suffix, e.content)
-                }).collect();
-                return Ok(res.join("\n\n---\n\n"));
-            }
-
-            if action == BrainMemoryAction::Modify {
-                let id = input.id.ok_or_else(|| "Error: id is required for 'modify'.".to_string())?;
-                let text = input.content.ok_or_else(|| "Error: content is required for 'modify'.".to_string())?;
-                if text.trim().is_empty() {
-                    return Err("Error: content is empty.".to_string());
-                }
-
-                let content = ensure_working_notes_section(&target_file, target_name)?;
-                let parts = extract_working_notes_block(&content);
-                let mut entries = list_entries(&parts.section);
-                
-                if let Some(target) = entries.iter_mut().find(|e| e.id == id) {
-                    target.content = text.trim().to_string();
-                    target.updated_time = Some(get_clock_time());
-                    
-                    let updated_section = serialize_entries(&entries);
-                    safe_write(&target_file, &format!("{}{}{}", parts.before, updated_section, parts.after))?;
-                    return Ok(format!("Working note {} updated in {}.md.", id, target_name));
-                } else {
-                    return Err(format!("No working note found with ID {} in {}.md.", id, target_name));
-                }
-            }
-
-            if action == BrainMemoryAction::Delete {
-                let id = input.id.ok_or_else(|| "Error: id is required for 'delete'.".to_string())?;
-                
-                let content = ensure_working_notes_section(&target_file, target_name)?;
-                let parts = extract_working_notes_block(&content);
-                let mut entries = list_entries(&parts.section);
-                
-                if entries.iter().any(|e| e.id == id) {
-                    entries.retain(|e| e.id != id);
-                    let updated_section = serialize_entries(&entries);
-                    safe_write(&target_file, &format!("{}{}{}", parts.before, updated_section, parts.after))?;
-                    return Ok(format!("Deleted working note {} from {}.md.", id, target_name));
-                } else {
-                    return Err(format!("No working note found with ID {} in {}.md.", id, target_name));
-                }
-            }
-
-            Err("Invalid action.".to_string())
+            background
+                .spawn(async move { execute_brain_memory(input) })
+                .await
         })
+    }
+}
+
+fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
+    let mut action = input.action;
+    if action == BrainMemoryAction::Auto {
+        action = if input
+            .content
+            .as_ref()
+            .map(|c| !c.trim().is_empty())
+            .unwrap_or(false)
+        {
+            BrainMemoryAction::Create
+        } else {
+            BrainMemoryAction::Read
+        };
+    }
+
+    if let Some(ref date) = input.date {
+        if !is_valid_iso_date(date) {
+            return Err("Error: date must be in YYYY-MM-DD format.".to_string());
+        }
+    }
+
+    let target_date = input.date.clone().unwrap_or_else(get_today_date);
+    let target_name = if input.target.as_str() != "auto" {
+        input.target.as_str()
+    } else {
+        "settings"
+    };
+
+    let m_dir = memory_dir();
+    let target_file = m_dir.join(format!("{target_name}.md"));
+
+    match action {
+        BrainMemoryAction::DumpAll => {
+            let all_targets = ["about", "goals", "settings", "projects", "bookmark"];
+            let mut results = Vec::with_capacity(all_targets.len());
+            for t in all_targets {
+                let fp = m_dir.join(format!("{t}.md"));
+                let content = read_full_file(&fp, t)?;
+                results.push(format!(
+                    "{0}\n# {1}\n{0}\n{2}",
+                    "=".repeat(40),
+                    t.to_uppercase(),
+                    content
+                ));
+            }
+            Ok(results.join("\n\n"))
+        }
+        BrainMemoryAction::BatchRead => {
+            let t_str = input
+                .targets
+                .ok_or_else(|| "Error: 'targets' is required for batch-read.".to_string())?;
+            let valid_set: HashSet<&str> =
+                ["about", "goals", "settings", "projects", "bookmark"]
+                    .into_iter()
+                    .collect();
+            let mut seen = HashSet::new();
+            let mut requested = Vec::new();
+            let mut invalid = Vec::new();
+
+            for raw in t_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_set.contains(raw) {
+                    invalid.push(raw);
+                } else if seen.insert(raw) {
+                    requested.push(raw);
+                }
+            }
+
+            if !invalid.is_empty() {
+                return Err(format!(
+                    "Error: invalid target(s): {}. Valid: about, goals, settings, projects, bookmark.",
+                    invalid.join(", ")
+                ));
+            }
+            if requested.is_empty() {
+                return Err(
+                    "Error: no targets provided. Valid: about, goals, settings, projects, bookmark."
+                        .to_string(),
+                );
+            }
+
+            let mut results = Vec::with_capacity(requested.len());
+            for t in requested {
+                let fp = m_dir.join(format!("{t}.md"));
+                let content = read_full_file(&fp, t)?;
+                results.push(format!(
+                    "{0}\n# {1}\n{0}\n{2}",
+                    "=".repeat(40),
+                    t.to_uppercase(),
+                    content
+                ));
+            }
+            Ok(results.join("\n\n"))
+        }
+        BrainMemoryAction::List => {
+            if !target_file.exists() {
+                return Ok(format!("No working notes in {target_name}.md."));
+            }
+            let content = fs::read_to_string(&target_file)
+                .map_err(|e| format!("Failed to read {target_name}.md: {e}"))?;
+            let parts = extract_working_notes_block(&content);
+            let entries = list_entries(&parts.section);
+            if entries.is_empty() {
+                return Ok(format!("No working notes in {target_name}.md."));
+            }
+            let lines: Vec<String> = entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let first_line = e.content.lines().next().unwrap_or("");
+                    let updated_suffix = e
+                        .updated_time
+                        .as_deref()
+                        .map(|ut| format!(" [updated {ut}]"))
+                        .unwrap_or_default();
+                    format!(
+                        "{}. [{}] {} | ID: {}{}\n   {}",
+                        i + 1,
+                        e.time,
+                        e.date,
+                        e.id,
+                        updated_suffix,
+                        first_line
+                    )
+                })
+                .collect();
+            Ok(format!(
+                "Working Notes in {target_name}.md ({}):\n\n{}",
+                entries.len(),
+                lines.join("\n\n")
+            ))
+        }
+        BrainMemoryAction::Read => {
+            if !target_file.exists() {
+                return Ok(format!("No working notes in {target_name}.md."));
+            }
+            let content = fs::read_to_string(&target_file)
+                .map_err(|e| format!("Failed to read {target_name}.md: {e}"))?;
+            let parts = extract_working_notes_block(&content);
+            let entries = list_entries(&parts.section);
+            if entries.is_empty() {
+                return Ok(format!("No working notes in {target_name}.md."));
+            }
+
+            if let Some(id) = input.id {
+                return entries
+                    .iter()
+                    .find(|e| e.id == id && input.date.as_deref().map_or(true, |d| e.date == d))
+                    .map(format_entry_block)
+                    .ok_or_else(|| {
+                        format!("No working note found with ID {id} in {target_name}.md.")
+                    });
+            }
+
+            if let Some(date) = input.date {
+                let filtered: Vec<String> = entries
+                    .iter()
+                    .filter(|e| e.date == date)
+                    .map(format_entry_block)
+                    .collect();
+                if filtered.is_empty() {
+                    return Ok(format!("No working notes for {date} in {target_name}.md."));
+                }
+                return Ok(filtered.join("\n\n---\n\n"));
+            }
+
+            Ok(entries
+                .iter()
+                .map(format_entry_block)
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n"))
+        }
+        BrainMemoryAction::Create => {
+            let text = input
+                .content
+                .ok_or_else(|| "Error: content is required for 'create'.".to_string())?;
+            if text.trim().is_empty() {
+                return Err("Error: content is empty.".to_string());
+            }
+            let _guard = MEMORY_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ensure_dir(&m_dir)?;
+            let content = ensure_working_notes_section(&target_file, target_name)?;
+            let parts = extract_working_notes_block(&content);
+            let entries = list_entries(&parts.section);
+
+            if is_duplicate_entry(&entries, &target_date, &text) {
+                return Ok(format!(
+                    "Skipped: identical note already exists in {target_name}.md for {target_date}."
+                ));
+            }
+
+            let entry_id = build_entry_id(&target_date);
+            let new_entry = build_entry_markdown(&target_date, &entry_id, &text);
+            let updated_section = format!("{}\n\n{new_entry}", parts.section.trim_end());
+            safe_write(
+                &target_file,
+                &format!("{}{updated_section}{}", parts.before, parts.after),
+            )?;
+            Ok(format!(
+                "Working note created in {target_name}.md with ID {entry_id}."
+            ))
+        }
+        BrainMemoryAction::Modify => {
+            let id = input
+                .id
+                .ok_or_else(|| "Error: id is required for 'modify'.".to_string())?;
+            let text = input
+                .content
+                .ok_or_else(|| "Error: content is required for 'modify'.".to_string())?;
+            if text.trim().is_empty() {
+                return Err("Error: content is empty.".to_string());
+            }
+            let _guard = MEMORY_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !target_file.exists() {
+                return Err(format!(
+                    "No working note found with ID {id} in {target_name}.md."
+                ));
+            }
+
+            let content = ensure_working_notes_section(&target_file, target_name)?;
+            let parts = extract_working_notes_block(&content);
+            let mut entries = list_entries(&parts.section);
+
+            if let Some(target) = entries.iter_mut().find(|e| e.id == id) {
+                target.content = text.trim().to_string();
+                target.updated_time = Some(get_clock_time());
+                let updated_section = serialize_entries(&entries);
+                safe_write(
+                    &target_file,
+                    &format!("{}{updated_section}{}", parts.before, parts.after),
+                )?;
+                Ok(format!("Working note {id} updated in {target_name}.md."))
+            } else {
+                Err(format!(
+                    "No working note found with ID {id} in {target_name}.md."
+                ))
+            }
+        }
+        BrainMemoryAction::Delete => {
+            let id = input
+                .id
+                .ok_or_else(|| "Error: id is required for 'delete'.".to_string())?;
+            let _guard = MEMORY_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !target_file.exists() {
+                return Err(format!(
+                    "No working note found with ID {id} in {target_name}.md."
+                ));
+            }
+
+            let content = ensure_working_notes_section(&target_file, target_name)?;
+            let parts = extract_working_notes_block(&content);
+            let mut entries = list_entries(&parts.section);
+            let original_len = entries.len();
+            entries.retain(|e| e.id != id);
+
+            if entries.len() < original_len {
+                let updated_section = serialize_entries(&entries);
+                safe_write(
+                    &target_file,
+                    &format!("{}{updated_section}{}", parts.before, parts.after),
+                )?;
+                Ok(format!("Deleted working note {id} from {target_name}.md."))
+            } else {
+                Err(format!(
+                    "No working note found with ID {id} in {target_name}.md."
+                ))
+            }
+        }
+        BrainMemoryAction::Auto => unreachable!("auto resolved above"),
     }
 }

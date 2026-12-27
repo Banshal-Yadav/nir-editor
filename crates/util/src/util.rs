@@ -353,7 +353,7 @@ pub fn get_zed_cli_path() -> Result<PathBuf> {
         // bin/nir is for installed builds, ./cli is for development builds.
         &["../bin/nir", "./cli"]
     } else {
-        anyhow::bail!("unsupported platform for determining zed-cli path");
+        anyhow::bail!("unsupported platform for determining nir-cli path");
     };
 
     possible_locations
@@ -367,7 +367,7 @@ pub fn get_zed_cli_path() -> Result<PathBuf> {
         })
         .with_context(|| {
             format!(
-                "could not find zed-cli from any of: {}",
+                "could not find nir-cli from any of: {}",
                 possible_locations.join(", ")
             )
         })

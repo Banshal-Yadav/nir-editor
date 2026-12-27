@@ -40,12 +40,11 @@ impl AgentServer for NativeAgentServer {
         let thread_store = self.thread_store.clone();
         cx.spawn(async move |cx| {
             log::debug!("Creating templates for native agent");
-            let templates = Templates::new();
+            let templates = Templates::try_new()?;
 
             log::debug!("Creating native agent entity");
             let agent = cx.update(|cx| NativeAgent::new(thread_store, templates, fs, cx));
 
-            // Create the connection wrapper
             let connection = NativeAgentConnection(agent);
             log::debug!("NativeAgentServer connection established successfully");
 

@@ -13,12 +13,16 @@ struct Assets;
 pub struct Templates(Handlebars<'static>);
 
 impl Templates {
-    pub fn new() -> Arc<Self> {
+    pub fn try_new() -> Result<Arc<Self>> {
         let mut handlebars = Handlebars::new();
         handlebars.set_strict_mode(true);
         handlebars.register_helper("contains", Box::new(contains));
-        handlebars.register_embed_templates::<Assets>().unwrap();
-        Arc::new(Self(handlebars))
+        handlebars.register_embed_templates::<Assets>()?;
+        Ok(Arc::new(Self(handlebars)))
+    }
+
+    pub fn new() -> Arc<Self> {
+        Self::try_new().expect("embedded agent templates should be valid")
     }
 }
 
