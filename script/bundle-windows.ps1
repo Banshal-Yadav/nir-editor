@@ -116,7 +116,7 @@ function GenerateLicenses {
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build nir.exe, cli.exe and auto_update_helper.exe
-    cargo build --release --package nir --package cli --package auto_update_helper --target $target
+    cargo build --release --config .cargo/bundle-config.toml --package nir --package cli --package auto_update_helper --target $target
     Copy-Item -Path ".\$CargoOutDir\nir.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto_update_helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
