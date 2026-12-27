@@ -58,23 +58,9 @@ const MEMORY_FILES: &[(&str, &str)] = &[
 ];
 
 fn reset_session_history() {
-    if let Err(err) = nir_analytics::reset_state_db() {
-        log::error!("failed to reset session database: {err:#}");
-    }
-
-    if let Some(logs_dir) = logs_folder_path() {
-        if logs_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&logs_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().map_or(false, |ext| ext == "md") {
-                        if let Err(err) = std::fs::remove_file(&path) {
-                            log::error!("failed to remove {}: {err:#}", path.display());
-                        }
-                    }
-                }
-            }
-        }
+    if let Err(err) = nir_analytics::reset_session_history() {
+        log::error!("failed to reset session history: {err:#}");
+        return;
     }
 
     log::info!("Session history reset");

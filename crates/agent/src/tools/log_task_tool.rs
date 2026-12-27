@@ -25,7 +25,7 @@ impl AgentTool for LogTaskTool {
     const NAME: &'static str = "log_task_completion";
 
     fn description() -> SharedString {
-        "Record a completed engineering milestone in the persistent cross-session task log. Returns an Entry ID (YYYY-MM-DD-YYYYMMDDHHMMSS-xxxx). Use only for meaningful finished work worth recalling later (features, architecture changes, bug fixes) or when the user asks to log something — not for small tweaks, reading files, or conversation.".into()
+        "Record a completed engineering milestone in the persistent cross-session task log. Returns an Entry ID (YYYY-MM-DD-YYYYMMDDHHMMSS-<8 random>-<hex seq>). Use only for meaningful finished work worth recalling later (features, architecture changes, bug fixes) or when the user asks to log something — not for small tweaks, reading files, or conversation.".into()
     }
 
     fn kind() -> acp::ToolKind {

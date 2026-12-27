@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use chrono::{NaiveDate, Utc};
 use log;
-use rand::{Rng, distributions::Alphanumeric};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sqlez::connection::Connection;
 use std::fs::{self, OpenOptions};
@@ -22,20 +22,55 @@ pub struct LogEntry {
 static DB_CACHE: OnceLock<Mutex<Option<(PathBuf, Connection)>>> = OnceLock::new();
 static LOG_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ENTRY_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn resolve_home_dir() -> PathBuf {
-    if cfg!(windows) {
-        if let Ok(path) = std::env::var("APPDATA") {
-            return PathBuf::from(path);
+fn normalize_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_home_dir_from(
+    is_windows: bool,
+    appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let valid_abs = |val: Option<std::ffi::OsString>| -> Option<PathBuf> {
+        let os = val?;
+        if os.to_string_lossy().trim().is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(os);
+        path.is_absolute().then_some(path)
+    };
+
+    if is_windows {
+        if let Some(path) = valid_abs(appdata) {
+            return Ok(path);
         }
     }
-    if let Ok(path) = std::env::var("HOME") {
-        return PathBuf::from(path);
+    if let Some(path) = valid_abs(home) {
+        return Ok(path);
     }
-    if let Ok(path) = std::env::var("USERPROFILE") {
-        return PathBuf::from(path);
+    if let Some(path) = valid_abs(userprofile) {
+        return Ok(path);
     }
-    PathBuf::from(".")
+    let vars = if is_windows {
+        "APPDATA, HOME, USERPROFILE"
+    } else {
+        "HOME, USERPROFILE"
+    };
+    Err(anyhow::anyhow!(
+        "Could not determine absolute home/config directory ({vars} are unset, blank, or relative)"
+    ))
+}
+
+fn resolve_home_dir() -> Result<PathBuf> {
+    resolve_home_dir_from(
+        cfg!(windows),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
 }
 
 pub fn is_valid_iso_date(date: &str) -> bool {
@@ -79,7 +114,7 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
 }
 
 pub fn get_brain_dir() -> Result<PathBuf> {
-    let mut path = resolve_home_dir();
+    let mut path = resolve_home_dir()?;
     path.push(".nir");
     path.push("brain");
     fs::create_dir_all(&path).context("Failed to create brain directory")?;
@@ -106,16 +141,44 @@ pub fn get_memory_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
+pub fn random_id_suffix() -> String {
+    const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    (0..8)
+        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+        .collect()
+}
+
 fn build_entry_id(now: chrono::DateTime<Utc>) -> (String, String) {
     let date_str = now.format("%Y-%m-%d").to_string();
     let compact = now.format("%Y%m%d%H%M%S").to_string();
-    let random: String = rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(4)
-        .map(char::from)
-        .collect::<String>()
-        .to_lowercase();
-    (format!("{date_str}-{compact}-{random}"), date_str)
+    let random = random_id_suffix();
+    let seq = ENTRY_SEQ.fetch_add(1, Ordering::Relaxed);
+    (format!("{date_str}-{compact}-{random}-{seq:04x}"), date_str)
+}
+
+fn append_daily_log_locked(
+    logs_dir: &Path,
+    date_str: &str,
+    time_str: &str,
+    entry_id: &str,
+    content: &str,
+) -> Result<()> {
+    fs::create_dir_all(logs_dir).context("Failed to create logs directory")?;
+    let file_path = logs_dir.join(format!("{date_str}.md"));
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file_path)
+        .context("Failed to open daily log file")?;
+
+    if file.metadata().map(|m| m.len() == 0).unwrap_or(false) {
+        writeln!(file, "# Daily Log - {date_str}\n")?;
+    }
+
+    writeln!(file, "[{time_str}] | ID:{entry_id} | {}", content.trim())?;
+    Ok(())
 }
 
 fn append_daily_log_with_id(
@@ -130,21 +193,7 @@ fn append_daily_log_with_id(
         .unwrap_or_else(|e| e.into_inner());
 
     let logs_dir = get_logs_dir()?;
-    let file_path = logs_dir.join(format!("{date_str}.md"));
-
-    let file_exists = file_path.exists();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&file_path)
-        .context("Failed to open daily log file")?;
-
-    if !file_exists {
-        writeln!(file, "# Daily Log - {date_str}\n")?;
-    }
-
-    writeln!(file, "[{time_str}] | ID:{entry_id} | {}", content.trim())?;
-    Ok(())
+    append_daily_log_locked(&logs_dir, date_str, time_str, entry_id, content)
 }
 
 pub fn write_daily_log(content: &str) -> Result<String> {
@@ -155,11 +204,8 @@ pub fn write_daily_log(content: &str) -> Result<String> {
     Ok(entry_id)
 }
 
-/// Inserts a checkpoint into SQLite and appends to the daily markdown log.
-/// If the markdown append fails, attempts a compensating delete of the DB row.
-/// Returns `Ok(None)` when session history is disabled.
-pub fn record_task_completion(summary: &str) -> Result<Option<String>> {
-    if !load_session_config().enabled {
+fn record_task_completion_in(brain_dir: &Path, summary: &str) -> Result<Option<String>> {
+    if !load_session_config_in(brain_dir).enabled {
         return Ok(None);
     }
 
@@ -171,7 +217,8 @@ pub fn record_task_completion(summary: &str) -> Result<Option<String>> {
     let now = Utc::now();
     let (entry_id, date_str) = build_entry_id(now);
     let time_str = now.format("%H:%M:%S").to_string();
-    let database_path = get_state_db_path().context("Failed to resolve state database path")?;
+    let database_path = brain_dir.join("state.db");
+    let logs_dir = brain_dir.join("logs");
 
     let checkpoint = CheckPointRecord {
         id: entry_id.clone(),
@@ -182,13 +229,20 @@ pub fn record_task_completion(summary: &str) -> Result<Option<String>> {
         error_recovery: false,
     };
 
+    // Always acquire LOG_FILE_LOCK before DB_CACHE to avoid deadlocks and reset races.
+    let _log_guard = LOG_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     with_cached_connection(&database_path, |connection| {
         insert_checkpoint(connection, &checkpoint)
     })
     .context("Failed to write checkpoint to FTS5 index")?;
 
     let log_line = format!("Completed Task: {trimmed}");
-    if let Err(err) = append_daily_log_with_id(&date_str, &time_str, &entry_id, &log_line) {
+    if let Err(err) = append_daily_log_locked(&logs_dir, &date_str, &time_str, &entry_id, &log_line)
+    {
         if let Err(rollback_err) = with_cached_connection(&database_path, |connection| {
             delete_checkpoint_row(connection, &entry_id).map(|_| ())
         }) {
@@ -200,6 +254,14 @@ pub fn record_task_completion(summary: &str) -> Result<Option<String>> {
     }
 
     Ok(Some(entry_id))
+}
+
+/// Inserts a checkpoint into SQLite and appends to the daily markdown log.
+/// If the markdown append fails, attempts a compensating delete of the DB row.
+/// Returns `Ok(None)` when session history is disabled.
+pub fn record_task_completion(summary: &str) -> Result<Option<String>> {
+    let brain_dir = get_brain_dir().context("Failed to resolve brain directory")?;
+    record_task_completion_in(&brain_dir, summary)
 }
 
 pub fn read_daily_log(date_str: &str, contains_query: Option<&str>) -> Result<Vec<LogEntry>> {
@@ -316,9 +378,7 @@ fn delete_checkpoint_row(connection: &Connection, target_id: &str) -> Result<boo
         .context("Failed to commit checkpoint delete transaction")
 }
 
-/// Removes a log entry by date and ID from both the markdown log and SQLite index.
-/// Propagates SQLite failures instead of reporting success when FTS5 stays stale.
-pub fn delete_log_entry(date_str: &str, target_id: &str) -> Result<bool> {
+fn delete_log_entry_in(brain_dir: &Path, date_str: &str, target_id: &str) -> Result<bool> {
     if !is_valid_iso_date(date_str) {
         return Err(anyhow::anyhow!(
             "Invalid date '{date_str}': expected YYYY-MM-DD"
@@ -328,43 +388,50 @@ pub fn delete_log_entry(date_str: &str, target_id: &str) -> Result<bool> {
     if target_id.is_empty() {
         return Err(anyhow::anyhow!("entry_id must not be empty"));
     }
-
-    let removed_from_md = {
-        let _guard = LOG_FILE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
-        let logs_dir = get_logs_dir()?;
-        let file_path = logs_dir.join(format!("{date_str}.md"));
-        if file_path.exists() {
-            let raw_content = fs::read_to_string(&file_path)
-                .with_context(|| format!("Failed to read daily log {}", file_path.display()))?;
-            let mut updated_lines = Vec::new();
-            let mut removed = false;
-            for line in raw_content.lines() {
-                if let Some(entry) = parse_line_entry(line.trim()) {
-                    if entry.id == target_id {
-                        removed = true;
-                        continue;
-                    }
-                }
-                updated_lines.push(line);
-            }
-            if removed {
-                let mut output = updated_lines.join("\n");
-                if !output.is_empty() {
-                    output.push('\n');
-                }
-                atomic_write(&file_path, &output)?;
-            }
-            removed
-        } else {
-            false
+    if target_id.len() >= 10 {
+        let id_date = &target_id[..10];
+        let at_boundary = target_id.len() == 10 || !target_id.as_bytes()[10].is_ascii_alphanumeric();
+        if at_boundary && is_valid_iso_date(id_date) && id_date != date_str {
+            return Err(anyhow::anyhow!(
+                "entry_id '{target_id}' belongs to '{id_date}', not '{date_str}'"
+            ));
         }
+    }
+
+    let _log_guard = LOG_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let logs_dir = brain_dir.join("logs");
+    let file_path = logs_dir.join(format!("{date_str}.md"));
+    let removed_from_md = if file_path.exists() {
+        let raw_content = fs::read_to_string(&file_path)
+            .with_context(|| format!("Failed to read daily log {}", file_path.display()))?;
+        let mut updated_lines = Vec::new();
+        let mut removed = false;
+        for line in raw_content.lines() {
+            if let Some(entry) = parse_line_entry(line.trim()) {
+                if entry.id == target_id {
+                    removed = true;
+                    continue;
+                }
+            }
+            updated_lines.push(line);
+        }
+        if removed {
+            let mut output = updated_lines.join("\n");
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            atomic_write(&file_path, &output)?;
+        }
+        removed
+    } else {
+        false
     };
 
-    let db_path = get_state_db_path().context("Failed to resolve state database path")?;
+    let db_path = brain_dir.join("state.db");
     let removed_from_db = with_cached_connection(&db_path, |connection| {
         delete_checkpoint_row(connection, target_id)
     })
@@ -381,27 +448,104 @@ pub fn delete_log_entry(date_str: &str, target_id: &str) -> Result<bool> {
     Ok(removed_from_md || removed_from_db)
 }
 
-/// Drops the cached SQLite handle before deleting `state.db` and WAL sidecars.
-pub fn reset_state_db() -> Result<()> {
-    let db_path = get_state_db_path().context("Failed to resolve state database path")?;
+/// Removes a log entry by date and ID from both the markdown log and SQLite index.
+/// Rejects IDs carrying a different leading `YYYY-MM-DD` date token and propagates
+/// SQLite errors rather than reporting success with a stale FTS5 row.
+pub fn delete_log_entry(date_str: &str, target_id: &str) -> Result<bool> {
+    let brain_dir = get_brain_dir().context("Failed to resolve brain directory")?;
+    delete_log_entry_in(&brain_dir, date_str, target_id)
+}
+
+fn reset_state_db_locked(db_path: &Path) -> Result<()> {
+    let normalized_target = normalize_path(db_path);
     let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    if guard
+        .as_ref()
+        .map(|(cached_path, _)| cached_path == &normalized_target)
+        .unwrap_or(false)
+    {
+        *guard = None;
+    }
 
+    let mut errors = Vec::new();
     for candidate in [
-        db_path.clone(),
+        db_path.to_path_buf(),
         db_path.with_extension("db-wal"),
         db_path.with_extension("db-shm"),
     ] {
         if let Err(err) = fs::remove_file(&candidate) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                return Err(err)
-                    .with_context(|| format!("Failed to remove {}", candidate.display()));
+                errors.push(format!("{}: {err}", candidate.display()));
             }
         }
     }
 
+    if !errors.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Failed to remove database files: {}",
+            errors.join(", ")
+        ));
+    }
     Ok(())
+}
+
+/// Acquires `LOG_FILE_LOCK`, drops the cached handle if it matches `state.db`,
+/// and removes `state.db` plus its `-wal`/`-shm` sidecars.
+pub fn reset_state_db() -> Result<()> {
+    let db_path = get_state_db_path().context("Failed to resolve state database path")?;
+    let _log_guard = LOG_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reset_state_db_locked(&db_path)
+}
+
+fn reset_session_history_in(brain_dir: &Path) -> Result<()> {
+    let _log_guard = LOG_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // Abort before touching markdown logs if DB deletion fails to avoid split-brain state.
+    reset_state_db_locked(&brain_dir.join("state.db"))?;
+
+    let mut errors = Vec::new();
+    let logs_dir = brain_dir.join("logs");
+    if logs_dir.exists() {
+        match fs::read_dir(&logs_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            if path.is_file() && path.extension().map_or(false, |ext| ext == "md") {
+                                if let Err(err) = fs::remove_file(&path) {
+                                    errors.push(format!("{}: {err}", path.display()));
+                                }
+                            }
+                        }
+                        Err(err) => errors.push(format!("{}: {err}", logs_dir.display())),
+                    }
+                }
+            }
+            Err(err) => errors.push(format!("{}: {err}", logs_dir.display())),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Session history reset encountered errors: {}",
+            errors.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// Clears `state.db` (plus WAL sidecars) and daily markdown logs under `LOG_FILE_LOCK`.
+pub fn reset_session_history() -> Result<()> {
+    let brain_dir = get_brain_dir().context("Failed to resolve brain directory")?;
+    reset_session_history_in(&brain_dir)
 }
 
 // =============================================================================
@@ -424,16 +568,17 @@ fn with_cached_connection<T>(
     database_path: &Path,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
+    let normalized_path = normalize_path(database_path);
     let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
 
     let needs_open = match guard.as_ref() {
-        Some((cached_path, _)) => cached_path != database_path,
+        Some((cached_path, _)) => cached_path != &normalized_path,
         None => true,
     };
     if needs_open {
         let connection = init_storage_engine(database_path)?;
-        *guard = Some((database_path.to_path_buf(), connection));
+        *guard = Some((normalized_path, connection));
     }
 
     let (_, connection) = guard.as_ref().expect("connection initialized");
@@ -723,15 +868,20 @@ fn get_session_config_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Defaults to enabled if the config file is missing or unreadable.
-pub fn load_session_config() -> SessionConfig {
-    let Ok(path) = get_session_config_path() else {
-        return SessionConfig::default();
-    };
+fn load_session_config_in(brain_dir: &Path) -> SessionConfig {
+    let path = brain_dir.join("config.json");
     let Ok(content) = std::fs::read_to_string(&path) else {
         return SessionConfig::default();
     };
     serde_json::from_str(&content).unwrap_or_default()
+}
+
+/// Defaults to enabled if brain dir resolution, file reading, or JSON parsing fails.
+pub fn load_session_config() -> SessionConfig {
+    let Ok(brain_dir) = get_brain_dir() else {
+        return SessionConfig::default();
+    };
+    load_session_config_in(&brain_dir)
 }
 
 pub fn save_session_config(config: &SessionConfig) -> Result<()> {
@@ -739,4 +889,166 @@ pub fn save_session_config(config: &SessionConfig) -> Result<()> {
     let serialized =
         serde_json::to_string_pretty(config).context("Failed to serialize session config")?;
     atomic_write(&path, &serialized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "nir_analytics_test_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let db_path = normalize_path(&self.0.join("state.db"));
+            let cache = DB_CACHE.get_or_init(|| Mutex::new(None));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .map(|(cached, _)| cached == &db_path)
+                .unwrap_or(false)
+            {
+                *guard = None;
+            }
+            drop(guard);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_home_dir_errors_when_unset_and_respects_priority() {
+        let abs = |s: &str| {
+            let p = if cfg!(windows) {
+                format!(r"C:\{s}")
+            } else {
+                format!("/{s}")
+            };
+            Some(std::ffi::OsString::from(p))
+        };
+
+        assert!(resolve_home_dir_from(true, None, None, None).is_err());
+        assert!(resolve_home_dir_from(false, abs("appdata"), None, None).is_err());
+        assert!(resolve_home_dir_from(true, Some("  ".into()), Some(".".into()), None).is_err());
+
+        assert_eq!(
+            resolve_home_dir_from(true, abs("appdata"), abs("home"), abs("profile")).unwrap(),
+            PathBuf::from(abs("appdata").unwrap())
+        );
+        assert_eq!(
+            resolve_home_dir_from(false, abs("appdata"), abs("home"), abs("profile")).unwrap(),
+            PathBuf::from(abs("home").unwrap())
+        );
+        assert_eq!(
+            resolve_home_dir_from(true, Some("".into()), None, abs("profile")).unwrap(),
+            PathBuf::from(abs("profile").unwrap())
+        );
+    }
+
+    #[test]
+    fn build_entry_id_unique_in_tight_loop() {
+        let now = Utc::now();
+        let expected_date = now.format("%Y-%m-%d").to_string();
+        let mut seen = HashSet::new();
+        for _ in 0..1000 {
+            let (id, date_str) = build_entry_id(now);
+            assert_eq!(date_str, expected_date);
+            assert!(id.starts_with(&format!("{expected_date}-")));
+            assert!(id.chars().all(|c| !c.is_ascii_uppercase()));
+            assert!(seen.insert(id), "duplicate entry id generated");
+        }
+    }
+
+    #[test]
+    fn delete_log_entry_rejects_date_mismatch_and_allows_matching_date() {
+        let dir = TestDir::new("date_mismatch");
+        let entry_id = record_task_completion_in(dir.path(), "Recorded milestone")
+            .unwrap()
+            .expect("logging enabled");
+        let real_date = entry_id[..10].to_string();
+        let wrong_date = if real_date == "2020-01-01" {
+            "2020-01-02"
+        } else {
+            "2020-01-01"
+        };
+
+        let err = delete_log_entry_in(dir.path(), wrong_date, &entry_id).unwrap_err();
+        assert!(
+            err.to_string().contains("belongs to"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            delete_log_entry_in(dir.path(), wrong_date, "2020-02-02").is_err(),
+            "exact 10-char ISO date id mismatch should be rejected"
+        );
+        assert!(
+            delete_log_entry_in(dir.path(), wrong_date, "2020-02-02_custom").is_err(),
+            "non-hyphen delimiter after ISO date prefix should be rejected"
+        );
+
+        let md_path = dir.path().join("logs").join(format!("{real_date}.md"));
+        assert!(fs::read_to_string(&md_path).unwrap().contains(&entry_id));
+        assert_eq!(count_checkpoints(&dir.path().join("state.db")).unwrap(), 1);
+
+        assert!(delete_log_entry_in(dir.path(), &real_date, &format!("  {entry_id}  ")).unwrap());
+        assert!(!fs::read_to_string(&md_path).unwrap().contains(&entry_id));
+        assert_eq!(count_checkpoints(&dir.path().join("state.db")).unwrap(), 0);
+    }
+
+    #[test]
+    fn reset_session_history_clears_db_and_logs_under_lock() {
+        let dir = TestDir::new("reset_lock");
+        let entry_id = record_task_completion_in(dir.path(), "Before reset")
+            .unwrap()
+            .expect("logging enabled");
+        let log_date = entry_id[..10].to_string();
+        let md_path = dir.path().join("logs").join(format!("{log_date}.md"));
+        let db_path = dir.path().join("state.db");
+        assert!(md_path.exists());
+        assert!(db_path.exists());
+        assert_eq!(count_checkpoints(&db_path).unwrap(), 1);
+
+        let lock_guard = LOG_FILE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reset_dir = dir.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = reset_session_history_in(&reset_dir);
+            done_tx.send(res).unwrap();
+        });
+        let blocked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err();
+        assert!(md_path.exists());
+        assert!(db_path.exists());
+        drop(lock_guard);
+
+        let reset_result = done_rx.recv().unwrap();
+        handle.join().unwrap();
+        assert!(blocked, "reset_session_history must wait for LOG_FILE_LOCK");
+        reset_result.unwrap();
+
+        assert!(!db_path.exists());
+        assert!(!db_path.with_extension("db-wal").exists());
+        assert!(!db_path.with_extension("db-shm").exists());
+        assert!(!md_path.exists());
+    }
 }
