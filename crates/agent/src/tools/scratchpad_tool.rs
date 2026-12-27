@@ -1,5 +1,5 @@
 ﻿use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,25 +17,25 @@ use crate::{AgentTool, ToolCallEventStream, ToolInput};
 
 static SCRATCHPAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn scratchpad_dir() -> PathBuf {
-    brain_dir().join("scratch")
+fn scratchpad_dir() -> Result<PathBuf, String> {
+    Ok(brain_dir()?.join("scratch"))
 }
 
-fn scratch_file() -> PathBuf {
-    scratchpad_dir().join("scratchpad.md")
+fn scratch_file() -> Result<PathBuf, String> {
+    Ok(scratchpad_dir()?.join("scratchpad.md"))
 }
 
-fn ensure_scratch_file() -> Result<(PathBuf, String), String> {
-    let dir = scratchpad_dir();
-    ensure_dir(&dir)?;
-    let file_path = scratch_file();
+fn ensure_scratch_file(file_path: &Path) -> Result<String, String> {
+    if let Some(dir) = file_path.parent() {
+        ensure_dir(dir)?;
+    }
     if !file_path.exists() {
         let content = format!("# 📝 Scratch Pad — Temporary Notes\n\n{WORKING_NOTES_SECTION}\n\n");
-        atomic_write(&file_path, &content)?;
-        return Ok((file_path, content));
+        atomic_write(file_path, &content)?;
+        return Ok(content);
     }
 
-    let mut content = fs::read_to_string(&file_path)
+    let mut content = fs::read_to_string(file_path)
         .map_err(|e| format!("Failed to read scratchpad: {e}"))?;
     if !content.contains(WORKING_NOTES_SECTION) {
         let separator = if content.ends_with("\n\n") {
@@ -46,9 +46,9 @@ fn ensure_scratch_file() -> Result<(PathBuf, String), String> {
             "\n\n"
         };
         content = format!("{content}{separator}{WORKING_NOTES_SECTION}\n\n");
-        atomic_write(&file_path, &content)?;
+        atomic_write(file_path, &content)?;
     }
-    Ok((file_path, content))
+    Ok(content)
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, Default)]
@@ -147,7 +147,7 @@ impl AgentTool for ScratchpadTool {
 }
 
 fn execute_scratchpad(input: ScratchpadInput) -> Result<String, String> {
-    let file_path = scratch_file();
+    let file_path = scratch_file()?;
 
     match input.action {
         ScratchpadAction::List => {
@@ -226,7 +226,7 @@ fn execute_scratchpad(input: ScratchpadInput) -> Result<String, String> {
                 .get_or_init(|| Mutex::new(()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let (file_path, content) = ensure_scratch_file()?;
+            let content = ensure_scratch_file(&file_path)?;
             let block = extract_working_notes_block(&content);
             let date = get_today_date();
             let id = build_entry_id(&date);
@@ -255,7 +255,7 @@ fn execute_scratchpad(input: ScratchpadInput) -> Result<String, String> {
             if !file_path.exists() {
                 return Err(format!("Note {id} not found in scratchpad."));
             }
-            let (file_path, content) = ensure_scratch_file()?;
+            let content = ensure_scratch_file(&file_path)?;
             let block = extract_working_notes_block(&content);
             let mut entries = list_entries(&block.section);
             if let Some(target) = entries.iter_mut().find(|e| e.id == id) {
@@ -282,7 +282,7 @@ fn execute_scratchpad(input: ScratchpadInput) -> Result<String, String> {
             if !file_path.exists() {
                 return Err(format!("Note {id} not found in scratchpad."));
             }
-            let (file_path, content) = ensure_scratch_file()?;
+            let content = ensure_scratch_file(&file_path)?;
             let block = extract_working_notes_block(&content);
             let mut entries = list_entries(&block.section);
             let original_len = entries.len();
@@ -306,7 +306,7 @@ fn execute_scratchpad(input: ScratchpadInput) -> Result<String, String> {
             if !file_path.exists() {
                 return Ok("Scratchpad cleared.".to_string());
             }
-            let (file_path, content) = ensure_scratch_file()?;
+            let content = ensure_scratch_file(&file_path)?;
             let block = extract_working_notes_block(&content);
             let updated_section = format!("{WORKING_NOTES_SECTION}\n\n");
             atomic_write(

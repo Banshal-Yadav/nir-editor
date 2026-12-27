@@ -2,7 +2,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use chrono::Utc;
 use regex::Regex;
 use schemars::JsonSchema;
@@ -26,27 +26,23 @@ static MEMORY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ID_SEQ: AtomicU32 = AtomicU32::new(0);
 static BACKUP_SEQ: AtomicU32 = AtomicU32::new(0);
 
-pub fn brain_dir() -> PathBuf {
-    nir_analytics::get_brain_dir().unwrap_or_else(|_| {
-        let base = if cfg!(windows) {
-            std::env::var("APPDATA")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .unwrap_or_else(|_| ".".to_string())
-        } else {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .unwrap_or_else(|_| ".".to_string())
-        };
-        PathBuf::from(base).join(".nir").join("brain")
-    })
+pub fn brain_dir() -> Result<PathBuf, String> {
+    nir_analytics::get_brain_dir().map_err(|e| format!("{e:#}"))
 }
 
-pub fn memory_dir() -> PathBuf {
-    brain_dir().join("memory")
+pub fn memory_dir() -> Result<PathBuf, String> {
+    Ok(brain_dir()?.join("memory"))
 }
 
-fn backup_dir() -> PathBuf {
-    memory_dir().join(".backups")
+fn backup_dir_in(brain_root: &Path) -> PathBuf {
+    brain_root.join("memory").join(".backups")
+}
+
+pub(super) fn lock_memory() -> MutexGuard<'static, ()> {
+    MEMORY_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) fn get_today_date() -> String {
@@ -71,12 +67,8 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub(super) fn build_entry_id(date: &str) -> String {
     let compact = Utc::now().format("%Y%m%dT%H%M%S").to_string();
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let suffix = (nanos.wrapping_add(seq)) % 10000;
-    format!("{date}-{compact}-{suffix:04}")
+    let random = nir_analytics::random_id_suffix();
+    format!("{date}-{compact}-{random}-{seq:04x}")
 }
 
 pub(super) fn ensure_dir(dir_path: &Path) -> Result<(), String> {
@@ -101,11 +93,11 @@ fn ensure_bookmark_file(file_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn auto_backup(file_path: &Path) -> Result<(), String> {
+fn auto_backup(brain_root: &Path, file_path: &Path) -> Result<(), String> {
     if !file_path.exists() {
         return Ok(());
     }
-    let b_dir = backup_dir();
+    let b_dir = backup_dir_in(brain_root);
     ensure_dir(&b_dir)?;
     let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
     let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%S-%3f").to_string();
@@ -134,8 +126,8 @@ fn auto_backup(file_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_write(file_path: &Path, content: &str) -> Result<(), String> {
-    auto_backup(file_path)?;
+fn safe_write(brain_root: &Path, file_path: &Path, content: &str) -> Result<(), String> {
+    auto_backup(brain_root, file_path)?;
     atomic_write(file_path, content)
 }
 
@@ -148,7 +140,11 @@ fn init_target_file(file_path: &Path, target_name: &str) -> Result<(), String> {
     }
 }
 
-fn ensure_working_notes_section(file_path: &Path, target_name: &str) -> Result<String, String> {
+fn ensure_working_notes_section(
+    brain_root: &Path,
+    file_path: &Path,
+    target_name: &str,
+) -> Result<String, String> {
     if !file_path.exists() {
         init_target_file(file_path, target_name)?;
     }
@@ -163,7 +159,7 @@ fn ensure_working_notes_section(file_path: &Path, target_name: &str) -> Result<S
             "\n\n"
         };
         content = format!("{content}{separator}{WORKING_NOTES_SECTION}\n\n");
-        safe_write(file_path, &content)?;
+        safe_write(brain_root, file_path, &content)?;
     }
     Ok(content)
 }
@@ -464,6 +460,11 @@ impl AgentTool for BrainMemoryTool {
 }
 
 fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
+    let brain_root = brain_dir()?;
+    execute_brain_memory_in(&brain_root, input)
+}
+
+fn execute_brain_memory_in(brain_root: &Path, input: BrainMemoryInput) -> Result<String, String> {
     let mut action = input.action;
     if action == BrainMemoryAction::Auto {
         action = if input
@@ -491,7 +492,7 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
         "settings"
     };
 
-    let m_dir = memory_dir();
+    let m_dir = brain_root.join("memory");
     let target_file = m_dir.join(format!("{target_name}.md"));
 
     match action {
@@ -641,12 +642,9 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
             if text.trim().is_empty() {
                 return Err("Error: content is empty.".to_string());
             }
-            let _guard = MEMORY_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = lock_memory();
             ensure_dir(&m_dir)?;
-            let content = ensure_working_notes_section(&target_file, target_name)?;
+            let content = ensure_working_notes_section(brain_root, &target_file, target_name)?;
             let parts = extract_working_notes_block(&content);
             let entries = list_entries(&parts.section);
 
@@ -660,6 +658,7 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
             let new_entry = build_entry_markdown(&target_date, &entry_id, &text);
             let updated_section = format!("{}\n\n{new_entry}", parts.section.trim_end());
             safe_write(
+                brain_root,
                 &target_file,
                 &format!("{}{updated_section}{}", parts.before, parts.after),
             )?;
@@ -677,17 +676,14 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
             if text.trim().is_empty() {
                 return Err("Error: content is empty.".to_string());
             }
-            let _guard = MEMORY_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = lock_memory();
             if !target_file.exists() {
                 return Err(format!(
                     "No working note found with ID {id} in {target_name}.md."
                 ));
             }
 
-            let content = ensure_working_notes_section(&target_file, target_name)?;
+            let content = ensure_working_notes_section(brain_root, &target_file, target_name)?;
             let parts = extract_working_notes_block(&content);
             let mut entries = list_entries(&parts.section);
 
@@ -696,6 +692,7 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
                 target.updated_time = Some(get_clock_time());
                 let updated_section = serialize_entries(&entries);
                 safe_write(
+                    brain_root,
                     &target_file,
                     &format!("{}{updated_section}{}", parts.before, parts.after),
                 )?;
@@ -710,17 +707,14 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
             let id = input
                 .id
                 .ok_or_else(|| "Error: id is required for 'delete'.".to_string())?;
-            let _guard = MEMORY_LOCK
-                .get_or_init(|| Mutex::new(()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _guard = lock_memory();
             if !target_file.exists() {
                 return Err(format!(
                     "No working note found with ID {id} in {target_name}.md."
                 ));
             }
 
-            let content = ensure_working_notes_section(&target_file, target_name)?;
+            let content = ensure_working_notes_section(brain_root, &target_file, target_name)?;
             let parts = extract_working_notes_block(&content);
             let mut entries = list_entries(&parts.section);
             let original_len = entries.len();
@@ -729,6 +723,7 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
             if entries.len() < original_len {
                 let updated_section = serialize_entries(&entries);
                 safe_write(
+                    brain_root,
                     &target_file,
                     &format!("{}{updated_section}{}", parts.before, parts.after),
                 )?;
@@ -740,5 +735,25 @@ fn execute_brain_memory(input: BrainMemoryInput) -> Result<String, String> {
             }
         }
         BrainMemoryAction::Auto => unreachable!("auto resolved above"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_entry_id_unique_in_tight_loop() {
+        let mut seen = HashSet::new();
+        for _ in 0..1000 {
+            let id = build_entry_id("2026-12-27");
+            assert!(id.starts_with("2026-12-27-"));
+            let header = format!("### [12:00:00] 2026-12-27 | ID: {id}");
+            assert!(
+                ENTRY_HEADER_RE.is_match(&header),
+                "generated id does not match ENTRY_HEADER_RE: {header}"
+            );
+            assert!(seen.insert(id), "duplicate entry id generated");
+        }
     }
 }

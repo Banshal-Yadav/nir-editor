@@ -4384,11 +4384,21 @@ impl Thread {
         // Load memories for injection into the system prompt.
         let global_memories = {
             let mut contents = String::new();
-            for file_name in ["about.md", "settings.md"] {
-                let path = crate::tools::memory_dir().join(file_name);
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    let target_name = file_name.strip_suffix(".md").unwrap_or(file_name);
-                    contents.push_str(&format!("\n### Memory Target: `{}`\n{}\n", target_name, content));
+            match crate::tools::memory_dir() {
+                Ok(mem_dir) => {
+                    for file_name in ["about.md", "settings.md"] {
+                        let path = mem_dir.join(file_name);
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            let target_name = file_name.strip_suffix(".md").unwrap_or(file_name);
+                            contents.push_str(&format!(
+                                "\n### Memory Target: `{}`\n{}\n",
+                                target_name, content
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("Failed to resolve brain memory directory: {err}");
                 }
             }
             if contents.is_empty() { None } else { Some(contents) }
@@ -6681,6 +6691,15 @@ impl ToolCallEventStreamReceiver {
             update.terminal
         } else {
             panic!("Expected terminal but got: {:?}", event);
+        }
+    }
+
+    pub async fn expect_plan(&mut self) -> acp::Plan {
+        let event = self.0.next().await;
+        if let Some(Ok(ThreadEvent::Plan(plan))) = event {
+            plan
+        } else {
+            panic!("Expected plan but got: {:?}", event);
         }
     }
 }
