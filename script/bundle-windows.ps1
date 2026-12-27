@@ -163,7 +163,17 @@ function ZipZedAndItsFriendsDebug {
         ".\$CargoOutDir\remote_server.pdb"
     )
 
-    Compress-Archive -Path $items -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
+    $existingItems = @($items | Where-Object { Test-Path -LiteralPath $_ })
+    if ($existingItems.Count -eq 0) {
+        Write-Output "No PDB files found; skipping debug symbol archive."
+        return
+    }
+    $missingItems = @($items | Where-Object { -not (Test-Path -LiteralPath $_) })
+    if ($missingItems.Count -gt 0) {
+        Write-Output "Skipping missing PDB files: $($missingItems -join ', ')"
+    }
+
+    Compress-Archive -Path $existingItems -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
 }
 
 
@@ -175,6 +185,11 @@ function UploadToSentry {
     }
     if ([string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN)) {
         Write-Output "missing SENTRY_AUTH_TOKEN. skipping sentry upload."
+        return
+    }
+    $pdbFiles = @(Get-ChildItem -LiteralPath $CargoOutDir -Filter "*.pdb" -File -ErrorAction SilentlyContinue)
+    if ($pdbFiles.Count -eq 0) {
+        Write-Output "no PDB files found. skipping sentry upload."
         return
     }
     Write-Output "Uploading zed debug symbols to sentry..."
