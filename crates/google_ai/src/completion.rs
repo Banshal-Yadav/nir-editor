@@ -244,15 +244,22 @@ impl ThinkingConfig {
 }
 
 fn is_google_thinking_model(model_id: &str) -> bool {
-    model_id.starts_with("gemini-2.5-") || model_id.starts_with("gemini-3")
+    model_id.starts_with("gemini-2.5-")
+        || model_id.starts_with("gemini-3")
+        || model_id.starts_with("gemini-4")
 }
 
 fn disabled_thinking_level(model_id: &str) -> Option<ThinkingLevel> {
     match model_id {
-        model_id if model_id.starts_with("gemini-3") && model_id.contains("-pro") => {
+        model_id
+            if (model_id.starts_with("gemini-3") || model_id.starts_with("gemini-4"))
+                && model_id.contains("-pro") =>
+        {
             Some(ThinkingLevel::Low)
         }
-        model_id if model_id.starts_with("gemini-3") => Some(ThinkingLevel::Minimal),
+        model_id if model_id.starts_with("gemini-3") || model_id.starts_with("gemini-4") => {
+            Some(ThinkingLevel::Minimal)
+        }
         _ => None,
     }
 }

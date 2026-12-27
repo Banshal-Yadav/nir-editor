@@ -628,8 +628,8 @@ impl Model {
             | Model::Gemini31Pro
             | Model::Gemini38Flash
             | Model::Gemini36Flash
-            | Model::Gemini35FlashLite => Some(65_536),
-            Model::Gemini4Argon => Some(1_000_000),
+            | Model::Gemini35FlashLite
+            | Model::Gemini4Argon => Some(65_536),
             Model::Custom { .. } => None,
         }
     }
