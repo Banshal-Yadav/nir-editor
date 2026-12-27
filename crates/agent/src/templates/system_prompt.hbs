@@ -228,6 +228,7 @@ The `terminal` tool runs inside a sandbox:
 {{/if}}
 - Network: outbound blocked.
 
+{{#if is_windows}}
 Elevated permissions per `terminal` call:
 
 - `allow_all_hosts: true` — unrestricted outbound network. On this platform the only way to grant network.
@@ -247,6 +248,7 @@ Elevated permissions per `terminal` call:
 Git metadata writes require `unsandboxed: true`. For read-only Git ops, prefer flags avoiding optional metadata writes (e.g., `git --no-optional-locks status`).
 
 User is prompted before execution and can grant per-command, per-thread, or always. Granted write paths won't re-prompt in this thread. Sandbox settings persist for the entire thread.
+{{/if}}
 
 {{#if model_name}}
 ## Model Information

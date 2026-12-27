@@ -180,6 +180,8 @@ mod tests {
         let rendered = template.render(&templates).unwrap();
         assert!(!rendered.contains("## Terminal sandbox"));
         assert!(!rendered.contains("allow_hosts"));
+        assert!(!rendered.contains("fs_write_paths"));
+        assert!(!rendered.contains("unsandboxed: true"));
     }
 
     #[test]
@@ -221,11 +223,12 @@ mod tests {
         assert!(rendered.contains("fs_write_paths"));
         assert!(rendered.contains("allow_fs_write_all: true"));
         assert!(rendered.contains("unsandboxed: true"));
-        assert!(rendered.contains("`.git` directories remain protected"));
-        assert!(rendered.contains("Git metadata writes are never grantable inside the sandbox"));
-        assert!(rendered.contains("request `unsandboxed: true` with a reason"));
+        assert!(rendered.contains("`.git` protected"));
+        assert!(rendered.contains("Git metadata paths never writable while sandboxed"));
+        assert!(rendered.contains("Git metadata writes require `unsandboxed: true`"));
         assert!(rendered.contains("git --no-optional-locks status"));
-        assert!(rendered.contains("for the rest of the thread"));
+        assert!(rendered.contains("persist for the entire thread"));
+        assert!(!rendered.contains("do not use on Windows"));
     }
 
     #[test]
@@ -244,6 +247,7 @@ mod tests {
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
             user_agents_md: None,
+            global_memories: None,
             sandboxing: true,
             is_linux: true,
             is_windows: false,
@@ -254,8 +258,9 @@ mod tests {
         assert!(rendered.contains("## Terminal sandbox"));
         // On Linux we must not advertise the special persistent `$TMPDIR`.
         assert!(!rendered.contains("$TMPDIR"));
-        assert!(rendered.contains("`/tmp` is writable"));
+        assert!(rendered.contains("`/tmp` writable"));
         assert!(rendered.contains("`/tmp/alpha`"));
+        assert!(!rendered.contains("do not use on Windows"));
     }
 
     #[test]
@@ -274,6 +279,7 @@ mod tests {
             model_name: Some("test-model".to_string()),
             date: "2026-01-01".to_string(),
             user_agents_md: None,
+            global_memories: None,
             sandboxing: true,
             is_linux: false,
             is_windows: true,
@@ -282,9 +288,9 @@ mod tests {
         let rendered = template.render(&templates).unwrap();
 
         assert!(rendered.contains("commands run inside WSL under Bubblewrap"));
-        assert!(rendered.contains("Protected Git metadata remains read-only"));
-        assert!(rendered.contains("do not use this on Windows"));
-        assert!(rendered.contains("such requests are rejected"));
+        assert!(rendered.contains("Git metadata read-only"));
+        assert!(rendered.contains("do not use on Windows (rejected"));
+        assert!(!rendered.contains("Host-scoped network via HTTP/HTTPS proxy"));
         assert!(rendered.contains("allow_all_hosts: true"));
         assert!(rendered.contains("git --no-optional-locks status"));
     }
@@ -307,7 +313,7 @@ mod tests {
         let rendered = template.render(&templates).unwrap();
 
         assert!(rendered.contains("## Terminal sandbox"));
-        assert!(rendered.contains("No project directories are currently writable"));
+        assert!(rendered.contains("No project directories writable"));
     }
 
     #[test]
